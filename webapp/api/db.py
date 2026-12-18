@@ -164,6 +164,31 @@ mined_patterns = Table(
     UniqueConstraint("kind", "key", name="uq_mined_patterns_kind_key"),
 )
 
+# The activity log an administrator reads: who did what, when. Append-only - nothing in the app
+# updates or deletes a row here (api/audit.py only inserts), and there is no route that does.
+# It deliberately keeps its own copy of the person's email and carries no foreign keys: an entry
+# must still make sense after a job is cleared out, and a failed sign-in has no user at all.
+#   action   - see api/audit.py ACTIONS
+#   user_id  - NULL for a failed sign-in with an unknown email, and for account changes made
+#              from the server's command line
+#   email    - who it was: the account's email, or the email typed on a failed sign-in
+#   summary  - one readable sentence
+#   details  - JSON with the specifics (old and new values, file names, ...)
+#   ip       - the address the request came from, as the proxy in front of the API reported it
+audit_log = Table(
+    "audit_log", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("at", DateTime, nullable=False, default=_now, index=True),
+    Column("user_id", Integer, nullable=True, index=True),
+    Column("email", String, nullable=False, default=""),
+    Column("action", String, nullable=False, index=True),
+    Column("job_id", Integer, nullable=True, index=True),
+    Column("record_id", Integer, nullable=True),
+    Column("summary", Text, nullable=False, default=""),
+    Column("details", JSON, nullable=True),
+    Column("ip", String, nullable=True),
+)
+
 engine = create_engine(config.DATABASE_URL, connect_args=(
     {"check_same_thread": False} if config.DATABASE_URL.startswith("sqlite") else {}
 ))

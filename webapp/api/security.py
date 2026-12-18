@@ -9,8 +9,9 @@ import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
+from sqlalchemy import select
 
-from . import config
+from . import config, db
 
 _bearer = HTTPBearer()
 
@@ -50,3 +51,17 @@ def decode_token(token: str) -> int:
 
 def current_user_id(creds: HTTPAuthorizationCredentials = Depends(_bearer)) -> int:
     return decode_token(creds.credentials)
+
+
+def require_admin(user_id: int) -> int:
+    """The user must be an administrator, checked against the database on every call (not read from
+    the token), so taking the flag away stops access at once rather than when the token expires."""
+    with db.engine.begin() as conn:
+        is_admin = conn.execute(select(db.users.c.is_admin).where(db.users.c.id == user_id)).scalar()
+    if not is_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only administrators can see this")
+    return user_id
+
+
+def current_admin_id(user_id: int = Depends(current_user_id)) -> int:
+    return require_admin(user_id)

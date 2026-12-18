@@ -295,7 +295,7 @@ def test_a_job_cannot_be_taken_before_its_files_are_stored():
     with _Sandbox():
         storage.LocalStorage.put_bytes = put_while_the_worker_looks
         try:
-            made = asyncio.run(api.create_job("OAU", "2019", [UploadFile(file=io.BytesIO(b"%PDF-1"), filename="a.pdf")], user_id=1))
+            made = asyncio.run(api.create_job("OAU", "2019", [UploadFile(file=io.BytesIO(b"%PDF-1"), filename="a.pdf")], request=None, user_id=1))
         finally:
             storage.LocalStorage.put_bytes = real_put
         check("a worker looking while the files are still being stored finds nothing to take", taken_mid_copy, [None])
@@ -310,7 +310,7 @@ def test_a_job_cannot_be_taken_before_its_files_are_stored():
         storage.LocalStorage.put_bytes = put_fails
         try:
             try:
-                asyncio.run(api.create_job("OAU", "2019", [UploadFile(file=io.BytesIO(b"x"), filename="a.pdf")], user_id=1))
+                asyncio.run(api.create_job("OAU", "2019", [UploadFile(file=io.BytesIO(b"x"), filename="a.pdf")], request=None, user_id=1))
                 got = "no error"
             except OSError:
                 got = "error reported"

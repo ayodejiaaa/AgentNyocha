@@ -6,6 +6,7 @@ import { readJobReply, sendWithProgress, type UploadProgress } from "./upload";
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 const TOKEN_KEY = "akowe_token";
 const NAME_KEY = "akowe_full_name";
+const ADMIN_KEY = "akowe_is_admin";
 
 export function getToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -17,9 +18,16 @@ export function getFullName(): string {
   return window.localStorage.getItem(NAME_KEY) || "";
 }
 
+// Only decides whether the Activity link is shown; the API refuses anyone who is not an administrator.
+export function isAdmin(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.localStorage.getItem(ADMIN_KEY) === "1";
+}
+
 export function logout() {
   window.localStorage.removeItem(TOKEN_KEY);
   window.localStorage.removeItem(NAME_KEY);
+  window.localStorage.removeItem(ADMIN_KEY);
   window.location.href = "/login";
 }
 
@@ -33,6 +41,7 @@ export async function login(email: string, password: string): Promise<void> {
   const data = await res.json();
   window.localStorage.setItem(TOKEN_KEY, data.token);
   window.localStorage.setItem(NAME_KEY, data.full_name || "");
+  window.localStorage.setItem(ADMIN_KEY, data.is_admin ? "1" : "0");
 }
 
 async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
@@ -196,6 +205,52 @@ export async function setPageNumber(pageId: number, page: string): Promise<{ rec
 export function pageImagesUrl(jobId: number): string {
   const token = getToken() || "";
   return `${API_URL}/jobs/${jobId}/page-images?token=${encodeURIComponent(token)}`;
+}
+
+// ---- activity log (administrators only) ----
+
+export type ActivityEntry = {
+  id: number;
+  at: string;            // ISO time with a zone mark
+  user_id: number | null;
+  name: string;          // "" for a failed sign-in with an unknown email, or a command-line action
+  email: string;
+  action: string;
+  label: string;         // the action in words
+  job_id: number | null;
+  record_id: number | null;
+  summary: string;
+  details: { changes?: { field: string; old: string; new: string }[]; files?: string[]; [k: string]: unknown } | null;
+  ip: string | null;
+};
+
+export type ActivityPage = {
+  entries: ActivityEntry[];
+  next_before_id: number | null;
+  actions: Record<string, string>;   // action -> words, in display order
+};
+
+export type ActivitySummary = {
+  people: { id: number; name: string; email: string }[];
+  actions: string[];
+  rows: ({ day: string; user_id: number; name: string } & Record<string, number | string>)[];
+};
+
+export class NotAdminError extends Error {}
+
+async function adminGet<T>(path: string): Promise<T> {
+  const res = await authFetch(path);
+  if (res.status === 403) throw new NotAdminError("Only administrators can see this page");
+  if (!res.ok) throw new Error("Could not load the activity log");
+  return res.json();
+}
+
+export const getActivity = (query: string) => adminGet<ActivityPage>(`/admin/activity?${query}`);
+export const getActivitySummary = (query: string) => adminGet<ActivitySummary>(`/admin/activity/summary?${query}`);
+
+export function activityExportUrl(query: string): string {
+  const token = getToken() || "";
+  return `${API_URL}/admin/activity/export?${query}&token=${encodeURIComponent(token)}`;
 }
 
 export { API_URL };

@@ -136,7 +136,11 @@ There is no self-sign-up. Accounts are created from the command line (it prompts
 docker compose -f docker-compose.aws.yml exec api python -m webapp.api.seed_users add jane@akowe.example "Jane Doe" --admin
 docker compose -f docker-compose.aws.yml exec api python -m webapp.api.seed_users add des1@akowe.example "A Reviewer"
 ```
-Running `add` again for an existing email **resets** that person's password. There is no admin screen for this yet - this is the way to add people and reset passwords.
+Running `add` again for an existing email **resets** that person's password (it never removes the administrator flag). To make an existing account an administrator - able to open the **Activity** page, the log of who did what - without changing its password:
+```bash
+docker compose -f docker-compose.aws.yml exec api python -m webapp.api.seed_users promote jane@akowe.example
+```
+There is no screen for adding people or resetting passwords - the command line is the way.
 
 ## 9. Smoke test (do this before telling anyone it's live)
 

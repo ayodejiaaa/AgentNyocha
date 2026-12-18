@@ -7,6 +7,7 @@ upload and queues a row for worker.py to pick up.
 
 import csv
 import io
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,7 @@ from sqlalchemy import select, text, update
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from pdf_extractor.parser import CANON_FIELDS  # noqa: E402
 
-from . import config, db, page_export, security, storage  # noqa: E402
+from . import audit, config, db, page_export, security, storage  # noqa: E402
 
 # The interactive API docs list every endpoint to anyone who can reach the server;
 # useful on a laptop, not something to publish for a system holding student records.
@@ -59,12 +60,25 @@ class LoginBody(BaseModel):
 
 
 @app.post("/auth/login")
-def login(body: LoginBody):
+def login(body: LoginBody, request: Request):
+    email = body.email.lower().strip()
+    ip = audit.client_ip(request)
     with db.engine.begin() as conn:
-        user = conn.execute(select(db.users).where(db.users.c.email == body.email.lower())).mappings().first()
-    if not user or not security.verify_password(body.password, user["password_hash"]):
+        user = conn.execute(select(db.users).where(db.users.c.email == email)).mappings().first()
+        if not user or not security.verify_password(body.password, user["password_hash"]):
+            # Logged as a separate committed entry before the error goes back; never records the password.
+            audit.record(conn, "login_failed", user_id=user["id"] if user else None, email=email,
+                         summary=f"Failed sign-in for {email[:80]}"
+                                 + ("" if user else " (no such account)"), ip=ip)
+            failed = True
+        else:
+            audit.record(conn, "login", user_id=user["id"], email=user["email"],
+                         summary=f"{user['full_name'] or user['email']} signed in", ip=ip)
+            failed = False
+    if failed:
         raise HTTPException(401, "Wrong email or password")
-    return {"token": security.create_token(user["id"], user["email"]), "full_name": user["full_name"]}
+    return {"token": security.create_token(user["id"], user["email"]), "full_name": user["full_name"],
+            "is_admin": bool(user["is_admin"])}
 
 
 # ---- jobs ---------------------------------------------------------------
@@ -83,7 +97,7 @@ def list_jobs(user_id: int = Depends(security.current_user_id)):
 
 
 @app.post("/jobs")
-async def create_job(university: str, year: str, files: list[UploadFile],
+async def create_job(university: str, year: str, files: list[UploadFile], request: Request,
                       user_id: int = Depends(security.current_user_id)):
     if not files:
         raise HTTPException(400, "At least one PDF is required")
@@ -117,6 +131,10 @@ async def create_job(university: str, year: str, files: list[UploadFile],
         raise
     with db.engine.begin() as conn:
         conn.execute(update(db.jobs).where(db.jobs.c.id == job_id).values(status="queued"))
+        audit.record(conn, "upload", user_id=user_id, job_id=job_id,
+                     summary=f"Uploaded {len(files)} file{'' if len(files) == 1 else 's'} for {university} {year}",
+                     details={"university": university, "year": year, "files": [f.filename for f in files]},
+                     ip=audit.client_ip(request))
     return {"id": job_id, "status": "queued"}
 
 
@@ -165,13 +183,17 @@ def _auth_header_or_query(request: Request, token: Optional[str]) -> int:
 
 @app.get("/jobs/{job_id}/export")
 def export_job(job_id: int, request: Request, token: Optional[str] = Query(default=None)):
-    _auth_header_or_query(request, token)
+    user_id = _auth_header_or_query(request, token)
     with db.engine.begin() as conn:
         job = conn.execute(select(db.jobs).where(db.jobs.c.id == job_id)).mappings().first()
         if not job:
             raise HTTPException(404, "Job not found")
         recs = conn.execute(select(db.records).where(db.records.c.job_id == job_id, db.records.c.removed.is_(False))
                              .order_by(db.records.c.row_index)).mappings().all()   # a removed row is not exported
+    with db.engine.begin() as conn:
+        audit.record(conn, "export_csv", user_id=user_id, job_id=job_id,
+                     summary=f"Downloaded the CSV for {job['university']} {job['year']} ({len(recs)} rows)",
+                     details={"rows": len(recs)}, ip=audit.client_ip(request))
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=CANON_FIELDS)
     writer.writeheader()
@@ -214,11 +236,18 @@ def set_page_number(page_id: int, body: PageNumberUpdate, user_id: int = Depends
     if value is None:
         raise HTTPException(422, "A page number is 1 to 3 digits, for example 45")
     with db.engine.begin() as conn:
-        if not conn.execute(select(db.pages.c.id).where(db.pages.c.id == page_id)).first():
+        page = conn.execute(select(db.pages).where(db.pages.c.id == page_id)).mappings().first()
+        if not page:
             raise HTTPException(404, "Page not found")
+        was = sorted({p for (p,) in conn.execute(select(db.records.c.page).where(db.records.c.page_id == page_id)).all()})
         updated = conn.execute(update(db.records).where(db.records.c.page_id == page_id).values(
             page=value, updated_by=user_id, updated_at=datetime.now(timezone.utc))).rowcount
         conn.execute(update(db.pages).where(db.pages.c.id == page_id).values(printed_page=value))
+        where = f"page {page['page_index'] + 1} of {page['source_file']}" if page["source_file"] else f"page {page['page_index'] + 1}"
+        was_text = ", ".join(w or "blank" for w in was) or "no rows"
+        audit.record(conn, "page_number", user_id=user_id, job_id=page["job_id"],
+                     summary=f"Set the page number to {value} (was {was_text}) on {where}, {updated} row{'' if updated == 1 else 's'}",
+                     details={"page_id": page_id, "where": where, "was": was, "now": value, "rows": updated})
     return {"ok": True, "records": updated, "page": value}
 
 
@@ -243,7 +272,7 @@ def export_page_images(job_id: int, request: Request, token: Optional[str] = Que
     Refused (409) until every page has exactly one confirmed number: a report
     built from a zip with unnumbered pages, or two pages competing for one name,
     would silently pull the wrong page."""
-    _auth_header_or_query(request, token)
+    user_id = _auth_header_or_query(request, token)
     job, plan = _plan_for_job(job_id)
     status = page_export.export_status(plan)
     if not status["ready"]:
@@ -257,6 +286,10 @@ def export_page_images(job_id: int, request: Request, token: Optional[str] = Que
         raise HTTPException(500, str(e))
     size = archive.seek(0, 2)
     archive.seek(0)
+    with db.engine.begin() as conn:
+        audit.record(conn, "export_page_images", user_id=user_id, job_id=job_id,
+                     summary=f"Downloaded the page images for {job['university']} {job['year']}",
+                     ip=audit.client_ip(request))
 
     def chunks():
         try:
@@ -308,13 +341,82 @@ def update_record(record_id: int, body: RecordUpdate, user_id: int = Depends(sec
               if (k in ("reviewed", "removed") and v is not None) or (k in _EDITABLE_FIELDS and v is not None)}
     if not values:
         raise HTTPException(400, "Nothing to update")
+    new_values = dict(values)
     values["updated_by"] = user_id
     values["updated_at"] = datetime.now(timezone.utc)
     with db.engine.begin() as conn:
-        result = conn.execute(update(db.records).where(db.records.c.id == record_id).values(**values))
-        if result.rowcount == 0:
+        before = conn.execute(select(db.records).where(db.records.c.id == record_id)).mappings().first()
+        if before is None:
             raise HTTPException(404, "Record not found")
+        conn.execute(update(db.records).where(db.records.c.id == record_id).values(**values))
+        _log_record_change(conn, user_id, before, new_values)
     return {"ok": True}
+
+
+def _log_record_change(conn, user_id: int, before, new_values: dict) -> None:
+    """One entry per kind of change that actually changed something: field edits (with each old and
+    new value), reviewed ticked or unticked, removed or restored. Saving a value that is already
+    there is not an event, so it adds nothing."""
+    label = audit.row_label(before["name"], before["page"])
+    common = {"user_id": user_id, "job_id": before["job_id"], "record_id": before["id"]}
+    changes = [{"field": f, "old": before[f], "new": v} for f, v in new_values.items()
+               if f in _EDITABLE_FIELDS and (before[f] or "") != v]
+    if changes:
+        fields = ", ".join(c["field"] for c in changes)
+        audit.record(conn, "edit", summary=f"Changed {fields} on {label}", details={"changes": changes}, **common)
+    if "reviewed" in new_values and bool(before["reviewed"]) != new_values["reviewed"]:
+        audit.record(conn, "review" if new_values["reviewed"] else "unreview",
+                     summary=("Marked reviewed: " if new_values["reviewed"] else "Un-marked as reviewed: ") + label, **common)
+    if "removed" in new_values and bool(before["removed"]) != new_values["removed"]:
+        audit.record(conn, "remove" if new_values["removed"] else "restore",
+                     summary=("Removed " if new_values["removed"] else "Restored ") + label, **common)
+
+
+# ---- activity log (administrators only) ---------------------------------
+
+def _window(date_from, date_to, tz_offset):
+    return audit.day_bounds(date_from, date_to, tz_offset)
+
+
+@app.get("/admin/activity")
+def admin_activity(user: Optional[int] = None, action: Optional[str] = None, job: Optional[int] = None,
+                   date_from: Optional[str] = None, date_to: Optional[str] = None, tz_offset: int = 0,
+                   before: Optional[int] = None, limit: int = 100,
+                   admin_id: int = Depends(security.current_admin_id)):
+    """Who did what, newest first, one page at a time (`before` continues from the last entry seen)."""
+    start, end = _window(date_from, date_to, tz_offset)
+    with db.engine.begin() as conn:
+        page = audit.entries(conn, user_id=user, action=action, job_id=job, start=start, end=end,
+                             before_id=before, limit=limit)
+    return page | {"actions": audit.ACTIONS}
+
+
+@app.get("/admin/activity/summary")
+def admin_activity_summary(date_from: Optional[str] = None, date_to: Optional[str] = None, tz_offset: int = 0,
+                           admin_id: int = Depends(security.current_admin_id)):
+    """Per person per day: edits, rows marked reviewed, rows removed, page numbers set."""
+    start, end = _window(date_from, date_to, tz_offset)
+    with db.engine.begin() as conn:
+        return audit.summary(conn, start, end, tz_offset)
+
+
+@app.get("/admin/activity/export")
+def admin_activity_export(request: Request, user: Optional[int] = None, action: Optional[str] = None,
+                          job: Optional[int] = None, date_from: Optional[str] = None, date_to: Optional[str] = None,
+                          tz_offset: int = 0, token: Optional[str] = Query(default=None)):
+    """The same filtered log as a CSV, oldest first (a download link, so the token may ride in the URL)."""
+    security.require_admin(_auth_header_or_query(request, token))
+    start, end = _window(date_from, date_to, tz_offset)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["time (UTC)", "person", "email", "action", "what happened", "job", "row id", "ip", "details"])
+    with db.engine.begin() as conn:
+        for e in audit.all_entries(conn, user_id=user, action=action, job_id=job, start=start, end=end):
+            writer.writerow([audit.csv_safe(c) for c in (
+                e["at"], e["name"], e["email"], e["label"], e["summary"], e["job_id"] or "",
+                e["record_id"] or "", e["ip"] or "", json.dumps(e["details"]) if e["details"] else "")])
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+                             headers={"Content-Disposition": 'attachment; filename="activity_log.csv"'})
 
 
 # ---- files (snapshot images, proxied - never a public URL) --------------

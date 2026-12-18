@@ -26,6 +26,7 @@ python -m webapp.api.test_page_export
 python -m webapp.api.test_deploy
 python -m webapp.api.test_progress
 python -m webapp.api.test_remove_rows
+python -m webapp.api.test_audit
 ```
 
 Local development needs none of the above: with nothing set it uses SQLite and a local
@@ -38,7 +39,30 @@ person:
 
 ```bash
 docker compose -f docker-compose.aws.yml exec api python -m webapp.api.seed_users add jane@akowe.example "Jane Doe"
+docker compose -f docker-compose.aws.yml exec api python -m webapp.api.seed_users promote jane@akowe.example
 ```
+
+`promote` makes an existing account an administrator without touching its password.
+Running `add` again for an existing email resets the password and never takes the
+administrator flag away.
+
+## The activity log (administrators only)
+
+An administrator sees an **Activity** link in the top bar (nobody else does, and the API
+refuses everyone else with a 403). The page shows who did what and when - sign-ins and
+failed sign-ins, uploads, every edit with its old and new value, rows marked reviewed,
+removed or restored, page numbers set, CSV and page-image downloads, and accounts created
+or reset from the command line - with filters for person, action, job and date, a count of
+the review work each person did each day, and a CSV download of whatever is filtered.
+
+- It is **append-only**: nothing in the app edits or deletes an entry, and there is no
+  route that could. (Someone with direct access to the database could - it is a normal table,
+  `audit_log`.)
+- Entries are written in the same database transaction as the change they describe.
+- It starts when this version is deployed; earlier work is not in it (the older rows only
+  carry their last editor and time).
+- Opening a job to look at it is not logged, only changes and downloads.
+- The address shown is what Cloudflare/Caddy reported; it is for orientation only.
 
 ## Page images, for building reports
 

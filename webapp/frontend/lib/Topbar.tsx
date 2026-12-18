@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { getFullName, logout } from "./api";
+import { getFullName, isAdmin, logout } from "./api";
 
 export default function Topbar({ crumb }: { crumb?: string }) {
   // localStorage doesn't exist during server rendering, so this can't be
@@ -13,12 +13,14 @@ export default function Topbar({ crumb }: { crumb?: string }) {
   // the first client render identical to the server's, then fills in the
   // real value right after mount.
   const [fullName, setFullName] = useState("");
-  useEffect(() => setFullName(getFullName()), []);
+  const [admin, setAdmin] = useState(false);
+  useEffect(() => { setFullName(getFullName()); setAdmin(isAdmin()); }, []);
 
   return (
     <div className="topbar">
       <Link href="/jobs" className="brand">Akowe Extraction Review</Link>
       {crumb && <span className="who">/ {crumb}</span>}
+      {admin && <Link href="/admin/activity" className="who">Activity</Link>}
       <span className="who">{fullName}</span>
       <button className="link" onClick={logout}>Log out</button>
     </div>
