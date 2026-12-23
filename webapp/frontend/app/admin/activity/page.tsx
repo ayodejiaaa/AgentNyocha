@@ -10,7 +10,8 @@ import {
 import { NO_FILTERS, activityQuery, browserOffset, dayLabel, describeChange, type ActivityFilters } from "@/lib/activity";
 
 const SUMMARY_COLUMNS: Record<string, string> = {
-  edit: "Edits", review: "Marked reviewed", remove: "Removed", page_number: "Page numbers set",
+  edit: "Edits", fill: "Fill downs", add_row: "Rows added", review: "Marked reviewed", remove: "Removed",
+  page_number: "Page numbers set",
 };
 
 function localDay(d: Date): string {
@@ -90,6 +91,9 @@ export default function ActivityPage() {
     }
   }
 
+  // A kind of work nobody did in the period gets no column.
+  const shownActions = summary ? summary.actions.filter((a) => summary.rows.some((r) => r[a])) : [];
+
   const set = (patch: Partial<ActivityFilters>) => setFilters((f) => ({ ...f, ...patch }));
 
   if (notAdmin) {
@@ -154,14 +158,14 @@ export default function ActivityPage() {
           ) : (
             <table className="jobs">
               <thead>
-                <tr><th>Day</th><th>Person</th>{summary.actions.map((a) => <th key={a}>{SUMMARY_COLUMNS[a] || a}</th>)}</tr>
+                <tr><th>Day</th><th>Person</th>{shownActions.map((a) => <th key={a}>{SUMMARY_COLUMNS[a] || a}</th>)}</tr>
               </thead>
               <tbody>
                 {summary.rows.map((r) => (
                   <tr key={`${r.day}-${r.user_id}`}>
                     <td>{dayLabel(r.day)}</td>
                     <td>{r.name}</td>
-                    {summary.actions.map((a) => <td key={a}>{r[a] || ""}</td>)}
+                    {shownActions.map((a) => <td key={a}>{r[a] || ""}</td>)}
                   </tr>
                 ))}
               </tbody>

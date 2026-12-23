@@ -9,8 +9,8 @@ Runs unchanged against SQLite (local dev, zero setup) or Postgres
 
 from datetime import datetime, timezone
 
-from sqlalchemy import (JSON, Boolean, Column, DateTime, ForeignKey, Integer,
-                         MetaData, String, Table, Text, UniqueConstraint, create_engine, inspect, text)
+from sqlalchemy import (JSON, Boolean, Column, DateTime, Float, ForeignKey, Integer,
+                         MetaData, String, Table, Text, UniqueConstraint, create_engine, inspect, select, text)
 
 from . import config
 
@@ -62,6 +62,9 @@ jobs = Table(
     Column("progress", Integer, nullable=False, default=0, server_default=text("0")),
     Column("progress_note", String, nullable=True),
     Column("attempts", Integer, nullable=False, default=0, server_default=text("0")),   # DB-side default too: an older version of the code, rolled back to, can still insert jobs
+    # Set when the reviewer says the booklet's sheet is finished. It locks nothing.
+    Column("finished_at", DateTime, nullable=True),
+    Column("finished_by", Integer, ForeignKey("users.id"), nullable=True),
 )
 
 # One row per physical page of the booklet that has names on it (a spread
@@ -104,6 +107,7 @@ records = Table(
     Column("job_id", Integer, ForeignKey("jobs.id"), nullable=False),
     Column("row_index", Integer, nullable=False),
     Column("name", Text, nullable=False, default=""),
+    Column("matric_number", Text, nullable=False, default="", server_default=text("''")),
     Column("faculty", Text, nullable=False, default=""),
     Column("department", Text, nullable=False, default=""),
     Column("course", Text, nullable=False, default=""),
@@ -128,6 +132,16 @@ records = Table(
     Column("page_id", Integer, ForeignKey("pages.id"), nullable=True),   # NULL for jobs processed before pages existed
     Column("updated_by", Integer, ForeignKey("users.id"), nullable=True),
     Column("updated_at", DateTime, nullable=True),
+    # "edited": some column other than the page number differs from what the tool
+    # first read. "added": the reviewer typed this row in; the tool never read it.
+    Column("edited", Boolean, nullable=False, default=False, server_default=text("false")),
+    Column("added", Boolean, nullable=False, default=False, server_default=text("false")),
+    # Where the row sits on its page image, as fractions (0-1) of the image, so
+    # the sheet can show the booklet around it. NULL for older jobs.
+    Column("pos_top", Float, nullable=True),
+    Column("pos_bottom", Float, nullable=True),
+    Column("pos_left", Float, nullable=True),
+    Column("pos_right", Float, nullable=True),
 )
 
 # What correction-mining has learned so far, kept across runs so the list of
@@ -202,7 +216,13 @@ _ADDED_COLUMNS = [("records", "removed", "BOOLEAN NOT NULL DEFAULT FALSE"),
                   ("jobs", "heartbeat_at", "TIMESTAMP"), ("jobs", "attempts", "INTEGER NOT NULL DEFAULT 0"),
                   ("records", "page_id", "INTEGER"),
                   ("pages", "page_note", "VARCHAR"), ("pages", "seen_numbers", "TEXT"),
-                  ("pages", "suggested_page", "VARCHAR")]
+                  ("pages", "suggested_page", "VARCHAR"),
+                  ("jobs", "finished_at", "TIMESTAMP"), ("jobs", "finished_by", "INTEGER"),
+                  ("records", "matric_number", "TEXT NOT NULL DEFAULT ''"),
+                  ("records", "edited", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                  ("records", "added", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                  ("records", "pos_top", "FLOAT"), ("records", "pos_bottom", "FLOAT"),
+                  ("records", "pos_left", "FLOAT"), ("records", "pos_right", "FLOAT")]
 
 
 def init_db():
@@ -216,6 +236,28 @@ def init_db():
             conn.execute(text("SELECT pg_advisory_xact_lock(727350)"))   # released at commit
         metadata.create_all(conn)
         existing = inspect(conn)
+        added = []
         for table, column, sql_type in _ADDED_COLUMNS:
             if column not in {c["name"] for c in existing.get_columns(table)}:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+                added.append((table, column))
+        if ("records", "edited") in added:
+            _mark_earlier_edits(conn)   # only now that every column above is there
+
+
+def is_edited(row, original: dict) -> bool:
+    """Whether any column except the page number differs from what the tool first read."""
+    return any((row[f] or "") != (original.get(f) or "") for f in original if f != "page")
+
+
+def _mark_earlier_edits(conn):
+    """Once, as the "edited" column is added: flag the rows corrected before it existed."""
+    present = {c["name"] for c in inspect(conn).get_columns("records")}
+    if not {"updated_by", "original_fields"} <= present:
+        return
+    wanted = [c for c in records.c if c.name in present]
+    touched = select(*wanted).where(records.c.updated_by.isnot(None))
+    ids = [r["id"] for r in conn.execute(touched).mappings()
+           if is_edited(r, {k: v for k, v in (r["original_fields"] or {}).items() if k in present})]
+    for start in range(0, len(ids), 500):
+        conn.execute(records.update().where(records.c.id.in_(ids[start:start + 500])).values(edited=True))

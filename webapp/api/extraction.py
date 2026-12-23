@@ -85,13 +85,15 @@ def process_job(job_id: int, require_claim: bool = False):
         db_rows = []
         for i, row in enumerate(rows):
             counts[row["confidence"]] = counts.get(row["confidence"], 0) + 1
-            original = {f: row.get(f, "") for f in CANON_FIELDS}
+            # all as text: the page number arrives as a number
+            original = {f: "" if row.get(f) is None else str(row.get(f, "")) for f in CANON_FIELDS}
             db_rows.append({
                 "job_id": job_id, "row_index": i, **original,
                 "original_fields": original,
                 "confidence": row["confidence"], "flag_reason": row["flag_reason"],
                 "review_image": row["review_image"] or None, "reviewed": row["confidence"] == "high",
                 "page_id": None,
+                **_row_position(records[i].get("_geom")),
             })
 
         steps.at("database", "Saving the results")
@@ -135,6 +137,21 @@ def process_job(job_id: int, require_claim: bool = False):
             conn.execute(update(db.jobs).where(db.jobs.c.id == job_id).values(status="failed", error_message=err))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _row_position(geom: dict | None) -> dict:
+    """Where a row sits on its page image, as fractions of the image, so the
+    review sheet can show the booklet around it at any image size."""
+    size = (geom or {}).get("image_size")
+    if not size or not size[0] or not size[1]:
+        return {"pos_top": None, "pos_bottom": None, "pos_left": None, "pos_right": None}
+    width, height = size
+
+    def fraction(value, whole):
+        return min(1.0, max(0.0, float(value) / whole))
+
+    return {"pos_top": fraction(geom["top"], height), "pos_bottom": fraction(geom["bottom"], height),
+            "pos_left": fraction(geom["left"], width), "pos_right": fraction(geom["right"], width)}
 
 
 def export_clean_rows(job_id: int) -> list[dict]:

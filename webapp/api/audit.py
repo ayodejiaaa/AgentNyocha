@@ -20,12 +20,16 @@ ACTIONS = {
     "login_failed": "Failed sign-in",
     "upload": "Uploaded a booklet",
     "edit": "Edited a row",
+    "fill": "Filled several rows",
+    "add_row": "Added a row",
     "review": "Marked a row reviewed",
     "unreview": "Un-marked a row as reviewed",
     "remove": "Removed a row",
     "restore": "Restored a row",
     "page_number": "Set a page number",
-    "export_csv": "Downloaded a CSV",
+    "export_csv": "Downloaded the spreadsheet",
+    "finish": "Marked a booklet finished",
+    "reopen": "Reopened a finished booklet",
     "export_page_images": "Downloaded the page images",
     "account_added": "Account created",
     "password_reset": "Password reset",
@@ -33,7 +37,7 @@ ACTIONS = {
 }
 
 # The actions the per-person daily summary counts: the review work itself.
-SUMMARY_ACTIONS = ("edit", "review", "remove", "page_number")
+SUMMARY_ACTIONS = ("edit", "fill", "add_row", "review", "remove", "page_number")
 
 MAX_PAGE = 500
 
@@ -155,7 +159,7 @@ def all_entries(conn, **filters):
 
 
 def summary(conn, start: Optional[datetime], end: Optional[datetime], tz_offset_minutes: int = 0) -> dict:
-    """Per person per local day: how many edits, rows marked reviewed, rows removed and page numbers set.
+    """Per person per local day: how many edits, fills, rows added, rows removed and page numbers set.
     Counts entries (one per change), so a row edited three times counts three."""
     t = db.audit_log.c
     q = select(t.at, t.user_id, t.action).where(t.action.in_(SUMMARY_ACTIONS), t.user_id.isnot(None))

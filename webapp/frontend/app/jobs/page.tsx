@@ -12,13 +12,18 @@ function StatusPill({ job }: { job: Job }) {
   return <span className={`status-pill ${job.status}`}>{job.status}</span>;
 }
 
-function Counts({ job }: { job: Job }) {
+// What has been done to a booklet's sheet, for whoever is following the work.
+function Work({ job }: { job: Job }) {
   if (job.status !== "ready") return null;
+  const parts = [
+    job.rows_edited > 0 && `${job.rows_edited} edited`,
+    job.rows_added > 0 && `${job.rows_added} added`,
+    job.rows_removed > 0 && `${job.rows_removed} removed`,
+  ].filter(Boolean);
   return (
     <span className="counts">
-      {job.record_count} records
-      {job.medium_count > 0 && <> &middot; <b className="medium">{job.medium_count} medium</b></>}
-      {job.low_count > 0 && <> &middot; <b className="low">{job.low_count} low</b></>}
+      {parts.length ? parts.join(" \u00b7 ") : "No changes yet"}
+      {job.last_edit_at && <div>last {new Date(job.last_edit_at).toLocaleString()}</div>}
     </span>
   );
 }
@@ -144,7 +149,7 @@ export default function JobsPage() {
             <table className="jobs">
               <thead>
                 <tr>
-                  <th>Booklet</th><th>Status</th><th>Uploaded by</th><th>Uploaded</th><th></th>
+                  <th>Booklet</th><th>Status</th><th>Uploaded by</th><th>Uploaded</th><th>Rows</th><th>Work done</th><th>Finished</th>
                 </tr>
               </thead>
               <tbody>
@@ -165,7 +170,16 @@ export default function JobsPage() {
                     </td>
                     <td>{j.uploaded_by_name}</td>
                     <td>{new Date(j.uploaded_at).toLocaleString()}</td>
-                    <td><Counts job={j} /></td>
+                    <td>{j.status === "ready" ? j.record_count + j.rows_added - j.rows_removed : ""}</td>
+                    <td><Work job={j} /></td>
+                    <td>
+                      {j.finished_at && (
+                        <span className="counts">
+                          <span className="status-pill ready">Finished</span>
+                          <div>{new Date(j.finished_at).toLocaleString()}</div>
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

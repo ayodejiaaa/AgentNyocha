@@ -41,8 +41,8 @@ DEFAULT_PATTERN = "{slug}-{year}-{page}"
 # "university-of-ibadan", the way its ground-truth CSVs are named - hence a
 # table. Keys are matched ignoring case, spaces and punctuation. Names not listed here
 # fall back to the university as typed, lower-cased with hyphens (see slug_for);
-# the entries marked "assumed" have no sample file to confirm them. Extend or
-# override from config.PAGE_IMAGE_SLUGS.
+# lasu, oau, oou and unilorin have no sample file but were confirmed by the user
+# (2026-12-18). Extend or override from config.PAGE_IMAGE_SLUGS.
 UNIVERSITY_SLUGS = {
     "covenant": "covenant-university",
     "covenant university": "covenant-university",
@@ -50,11 +50,11 @@ UNIVERSITY_SLUGS = {
     "ui": "unibadan",
     "university of ibadan": "unibadan",
     "unibadan": "unibadan",
-    "lasu": "lasu",            # assumed
-    "oau": "oau",              # assumed
-    "oou": "oou",              # its postgraduate booklet follows the unilag-pgs pattern (confirmed); the name itself assumed
+    "lasu": "lasu",            # confirmed by the user
+    "oau": "oau",              # confirmed by the user
+    "oou": "oou",              # its postgraduate booklet follows the unilag-pgs pattern (confirmed); the name confirmed by the user
     "unilag": "unilag",        # unilag-2019-102 (undergraduate) / unilag-pgs-2019-102 (postgraduate), from the samples
-    "unilorin": "unilorin",    # assumed
+    "unilorin": "unilorin",    # confirmed by the user
 }
 
 

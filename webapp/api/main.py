@@ -17,12 +17,12 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select, text, update
+from sqlalchemy import and_, case, func, select, text, update
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from pdf_extractor.parser import CANON_FIELDS  # noqa: E402
 
-from . import audit, config, db, page_export, security, storage  # noqa: E402
+from . import audit, config, db, page_export, security, storage, xlsx  # noqa: E402
 
 # The interactive API docs list every endpoint to anyone who can reach the server;
 # useful on a laptop, not something to publish for a system holding student records.
@@ -85,15 +85,39 @@ def login(body: LoginBody, request: Request):
 
 @app.get("/jobs")
 def list_jobs(user_id: int = Depends(security.current_user_id)):
+    """Every booklet, newest first, with what has been done to its sheet."""
+    r = db.records.c
+
+    def how_many(*conditions):
+        return func.sum(case((and_(*conditions), 1), else_=0))
+
     with db.engine.begin() as conn:
         rows = conn.execute(select(db.jobs).order_by(db.jobs.c.uploaded_at.desc())).mappings().all()
-        uploader_ids = {r["uploaded_by"] for r in rows}
-        uploaders = {}
-        if uploader_ids:
-            u_rows = conn.execute(select(db.users.c.id, db.users.c.full_name)
-                                   .where(db.users.c.id.in_(uploader_ids))).all()
-            uploaders = dict(u_rows)
-    return [dict(r) | {"uploaded_by_name": uploaders.get(r["uploaded_by"], "?")} for r in rows]
+        names = dict(conn.execute(select(db.users.c.id, db.users.c.full_name)).all())
+        work = {w["job_id"]: w for w in conn.execute(select(
+            r.job_id,
+            how_many(r.edited.is_(True), r.added.is_(False), r.removed.is_(False)).label("rows_edited"),
+            how_many(r.added.is_(True), r.removed.is_(False)).label("rows_added"),
+            how_many(r.removed.is_(True), r.added.is_(False)).label("rows_removed"),
+            func.max(r.updated_at).label("last_edit_at"),
+        ).group_by(r.job_id)).mappings()}
+    out = []
+    for job in rows:
+        done = work.get(job["id"], {})
+        out.append(_shape_job(job, names) | {
+            "rows_edited": done.get("rows_edited") or 0, "rows_added": done.get("rows_added") or 0,
+            "rows_removed": done.get("rows_removed") or 0,
+            "last_edit_at": audit.as_utc_iso(done.get("last_edit_at"))})
+    return out
+
+
+def _shape_job(job, names: dict) -> dict:
+    """A job row for the browser: people by name, and times marked as UTC so it
+    shows them in its own zone."""
+    return dict(job) | {
+        "uploaded_by_name": names.get(job["uploaded_by"], "?"),
+        "finished_by_name": names.get(job["finished_by"], "") if job["finished_by"] else "",
+        **{f: audit.as_utc_iso(job[f]) for f in ("uploaded_at", "processed_at", "finished_at", "heartbeat_at")}}
 
 
 @app.post("/jobs")
@@ -158,14 +182,18 @@ def get_job(job_id: int, user_id: int = Depends(security.current_user_id)):
         recs = conn.execute(select(db.records).where(db.records.c.job_id == job_id)
                              .order_by(db.records.c.row_index)).mappings().all()
         pages, by_page = _load_pages(conn, job_id)
+        names = dict(conn.execute(select(db.users.c.id, db.users.c.full_name)).all())
     page_by_id = {p["id"]: p for p in pages}
-    records = []
-    for r in recs:
-        page = page_by_id.get(r["page_id"]) or {}
-        # The edge strip is what a reviewer checks an uncertain page number against;
-        # None for a job processed before page images were kept.
-        records.append(dict(r) | {"pageno_image": page.get("number_image_key")})
-    return {"job": dict(job), "records": records}
+    records = [_shape_record(r, page_by_id.get(r["page_id"])) for r in recs]
+    return {"job": _shape_job(job, names), "records": records}
+
+
+def _shape_record(row, page) -> dict:
+    """A row plus its page's two images: the whole page, to show the booklet
+    around the row, and the edge strip an uncertain page number is checked
+    against. Both None for a job processed before page images were kept."""
+    page = page or {}
+    return dict(row) | {"page_image": page.get("image_key"), "pageno_image": page.get("number_image_key")}
 
 
 def _auth_header_or_query(request: Request, token: Optional[str]) -> int:
@@ -182,27 +210,35 @@ def _auth_header_or_query(request: Request, token: Optional[str]) -> int:
 
 
 @app.get("/jobs/{job_id}/export")
-def export_job(job_id: int, request: Request, token: Optional[str] = Query(default=None)):
+def export_job(job_id: int, request: Request, token: Optional[str] = Query(default=None), format: str = "csv"):
     user_id = _auth_header_or_query(request, token)
+    kind = "xlsx" if format == "xlsx" else "csv"
     with db.engine.begin() as conn:
         job = conn.execute(select(db.jobs).where(db.jobs.c.id == job_id)).mappings().first()
         if not job:
             raise HTTPException(404, "Job not found")
         recs = conn.execute(select(db.records).where(db.records.c.job_id == job_id, db.records.c.removed.is_(False))
                              .order_by(db.records.c.row_index)).mappings().all()   # a removed row is not exported
+    recs = [r for r in recs if not (r["added"] and not r["name"].strip())]   # a row added and never filled in
     with db.engine.begin() as conn:
         audit.record(conn, "export_csv", user_id=user_id, job_id=job_id,
-                     summary=f"Downloaded the CSV for {job['university']} {job['year']} ({len(recs)} rows)",
-                     details={"rows": len(recs)}, ip=audit.client_ip(request))
+                     summary=f"Downloaded the {'Excel file' if kind == 'xlsx' else 'CSV'} for "
+                             f"{job['university']} {job['year']} ({len(recs)} rows)",
+                     details={"rows": len(recs), "format": kind}, ip=audit.client_ip(request))
+    filename = page_export.safe_filename(f"{job['university']}_{job['year']}_clean") + f".{kind}"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    if kind == "xlsx":
+        data = xlsx.build(CANON_FIELDS, [[r[f] for f in CANON_FIELDS] for r in recs],
+                          f"{job['university']} {job['year']}")
+        return StreamingResponse(io.BytesIO(data), headers=headers,
+                                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=CANON_FIELDS)
     writer.writeheader()
     for r in recs:
         writer.writerow({f: r[f] for f in CANON_FIELDS})
     buf.seek(0)
-    filename = f"{job['university']}_{job['year']}_clean.csv"
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                              headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers=headers)
 
 
 def _plan_for_job(job_id: int):
@@ -319,6 +355,7 @@ _EDITABLE_FIELDS = set(CANON_FIELDS)
 
 class RecordUpdate(BaseModel):
     name: Optional[str] = None
+    matric_number: Optional[str] = None
     faculty: Optional[str] = None
     department: Optional[str] = None
     course: Optional[str] = None
@@ -348,9 +385,116 @@ def update_record(record_id: int, body: RecordUpdate, user_id: int = Depends(sec
         before = conn.execute(select(db.records).where(db.records.c.id == record_id)).mappings().first()
         if before is None:
             raise HTTPException(404, "Record not found")
+        values["edited"] = db.is_edited(dict(before) | new_values, before["original_fields"] or {})
         conn.execute(update(db.records).where(db.records.c.id == record_id).values(**values))
         _log_record_change(conn, user_id, before, new_values)
     return {"ok": True}
+
+
+# ---- working on the sheet: add a row, fill a column down, finish ----------
+
+class NewRow(BaseModel):
+    after_id: int   # the new row goes directly below this one
+
+
+# What a new row starts with: the headings of the row above it, which a missed
+# name almost always shares, and its page. The name and matric number are typed.
+_COPIED_TO_NEW_ROW = [f for f in CANON_FIELDS if f not in ("name", "matric_number")]
+
+
+@app.post("/jobs/{job_id}/records")
+def add_record(job_id: int, body: NewRow, user_id: int = Depends(security.current_user_id)):
+    """A row for a graduate the tool missed."""
+    r = db.records.c
+    with db.engine.begin() as conn:
+        job = conn.execute(select(db.jobs).where(db.jobs.c.id == job_id).with_for_update()).mappings().first()
+        if not job:
+            raise HTTPException(404, "Job not found")
+        above = conn.execute(select(db.records).where(r.id == body.after_id, r.job_id == job_id)).mappings().first()
+        if not above:
+            raise HTTPException(404, "Record not found")
+        conn.execute(update(db.records).where(r.job_id == job_id, r.row_index > above["row_index"])
+                     .values(row_index=r.row_index + 1))
+        new_id = conn.execute(db.records.insert().values(
+            job_id=job_id, row_index=above["row_index"] + 1, name="", matric_number="",
+            **{f: above[f] for f in _COPIED_TO_NEW_ROW},
+            original_fields={f: "" for f in CANON_FIELDS}, confidence="high", flag_reason="", reviewed=False,
+            added=True, page_id=above["page_id"], pos_top=above["pos_top"], pos_bottom=above["pos_bottom"],
+            pos_left=above["pos_left"], pos_right=above["pos_right"], review_image=above["review_image"],
+            updated_by=user_id, updated_at=datetime.now(timezone.utc),
+        )).inserted_primary_key[0]
+        audit.record(conn, "add_row", user_id=user_id, job_id=job_id, record_id=new_id,
+                     summary=f"Added a row below {audit.row_label(above['name'], above['page'])}")
+        row = conn.execute(select(db.records).where(r.id == new_id)).mappings().first()
+        page = conn.execute(select(db.pages).where(db.pages.c.id == row["page_id"])).mappings().first() \
+            if row["page_id"] is not None else None
+    return _shape_record(row, page)
+
+
+MAX_FILL = 5000
+
+
+class Fill(BaseModel):
+    field: str
+    value: str
+    record_ids: list[int]
+
+
+@app.post("/jobs/{job_id}/fill")
+def fill_column(job_id: int, body: Fill, user_id: int = Depends(security.current_user_id)):
+    """Puts one value into one column of many rows - a heading that was read
+    wrongly is wrong on every row under it. The page number is not filled this
+    way: it belongs to a page, and /pages/{id} sets it."""
+    if body.field not in _EDITABLE_FIELDS or body.field == "page":
+        raise HTTPException(422, "That column can't be filled down")
+    if not 0 < len(body.record_ids) <= MAX_FILL:
+        raise HTTPException(422, f"Choose between 1 and {MAX_FILL} rows")
+    r = db.records.c
+    now = datetime.now(timezone.utc)
+    with db.engine.begin() as conn:
+        rows = conn.execute(select(db.records).where(
+            r.job_id == job_id, r.id.in_(body.record_ids), r.removed.is_(False))
+            .order_by(r.row_index)).mappings().all()
+        changed = [row for row in rows if (row[body.field] or "") != body.value]
+        for row in changed:
+            edited = db.is_edited(dict(row) | {body.field: body.value}, row["original_fields"] or {})
+            conn.execute(update(db.records).where(r.id == row["id"]).values(
+                **{body.field: body.value}, edited=edited, updated_by=user_id, updated_at=now))
+        if changed:
+            old = sorted({row[body.field] or "" for row in changed})
+            column = body.field.replace("_", " ")
+            audit.record(conn, "fill", user_id=user_id, job_id=job_id,
+                         summary=f"Filled {column} on {len(changed)} row{'' if len(changed) == 1 else 's'}, "
+                                 f"starting at {audit.row_label(changed[0]['name'], changed[0]['page'])}",
+                         details={"changes": [{"field": body.field, "new": body.value,
+                                               "old": old[0] if len(old) == 1 else f"{len(old)} different values"}],
+                                  "rows": [{"id": row["id"], "old": row[body.field]} for row in changed]})
+    return {"ok": True, "records": [row["id"] for row in changed]}
+
+
+class Finish(BaseModel):
+    finished: bool
+
+
+@app.post("/jobs/{job_id}/finish")
+def finish_job(job_id: int, body: Finish, user_id: int = Depends(security.current_user_id)):
+    """The reviewer says this booklet's sheet is done (or not after all). It is
+    a note for whoever is following the work; nothing is locked."""
+    now = datetime.now(timezone.utc)
+    with db.engine.begin() as conn:
+        job = conn.execute(select(db.jobs).where(db.jobs.c.id == job_id)).mappings().first()
+        if not job:
+            raise HTTPException(404, "Job not found")
+        if job["status"] != "ready":
+            raise HTTPException(409, "This booklet has not finished processing")
+        if bool(job["finished_at"]) != body.finished:
+            conn.execute(update(db.jobs).where(db.jobs.c.id == job_id).values(
+                finished_at=now if body.finished else None, finished_by=user_id if body.finished else None))
+            audit.record(conn, "finish" if body.finished else "reopen", user_id=user_id, job_id=job_id,
+                         summary=f"{'Marked finished' if body.finished else 'Reopened'}: {job['university']} {job['year']}")
+        job = conn.execute(select(db.jobs).where(db.jobs.c.id == job_id)).mappings().first()
+        names = dict(conn.execute(select(db.users.c.id, db.users.c.full_name)).all())
+    return _shape_job(job, names)
 
 
 def _log_record_change(conn, user_id: int, before, new_values: dict) -> None:

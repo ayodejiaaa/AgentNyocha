@@ -11,7 +11,7 @@ For whoever is deploying it. The target is **one EC2 instance running containers
         │ HTTPS
         ▼
    ┌─────────────────────── EC2 instance (Docker) ───────────────────────┐
-   │  caddy  ──►  web   (Next.js review screen, port 3000)               │
+   │  caddy  ──►  web   (Next.js app, port 3000)                         │
    │         └──► api   (FastAPI, port 8000)  ──► RDS Postgres           │
    │              worker (OCR; polls the database for queued jobs) ──►   │
    └──────────────────────────────────────────────────────────────┬──────┘
@@ -23,7 +23,7 @@ For whoever is deploying it. The target is **one EC2 instance running containers
 |---|---|---|
 | `api` | FastAPI. Login, upload, review screen data, file and zip downloads. | Must stay responsive while OCR runs. |
 | `worker` | The extraction engine: Tesseract OCR, OpenCV, PyMuPDF. Takes queued jobs from the database, writes results back. Takes minutes per booklet and is CPU heavy. | Needs the Tesseract program installed, and its load must not slow the API. |
-| `web` | Next.js 14 review screen. | Separate build; the API's address is fixed at build time. |
+| `web` | Next.js 14 app (the sheets). | Separate build; the API's address is fixed at build time. |
 | `caddy` | HTTPS and routing; gets and renews certificates by itself. | Optional: replace it with an Application Load Balancer if you prefer. |
 
 `api` and `worker` are the same image with different commands (`webapp/api/Dockerfile`).
@@ -32,7 +32,7 @@ For whoever is deploying it. The target is **one EC2 instance running containers
 
 Be clear-eyed about this. The application was developed and tested on a Windows laptop with SQLite and local-disk files.
 
-**Verified:** all four test suites pass (`python -m pdf_extractor.test_units`, `webapp.api.test_mine_corrections`, `webapp.api.test_page_export`, `webapp.api.test_deploy`); the review screen builds for production; the code was exercised end to end on real booklet pages.
+**Verified:** the test suites listed in `webapp/README.md` pass; an earlier version of the screens built for production and was exercised end to end on real booklet pages. The spreadsheet screen has so far only been tried in the development server, with invented data.
 
 **Not verified - these are your first jobs:**
 1. **Postgres has never been run.** The code avoids Postgres-only and SQLite-only features and the schema upgrade runs under a Postgres advisory lock, but it has not been executed on Postgres. Step 7 (`check_deploy`) and the smoke test in step 9 are how you find out.
@@ -147,7 +147,7 @@ There is no screen for adding people or resetting passwords - the command line i
 1. Open `https://<WEB_HOST>` and log in.
 2. Upload a small PDF booklet (a few pages is enough) with a university and year.
 3. Watch the job go `queued` → `processing` → `ready` (a few minutes). In `logs worker` you will see `processing job N` / `finished job N`.
-4. Open the job: rows appear; flagged rows show a snapshot image. In the S3 console, confirm files appeared under `jobs/<id>/`.
+4. Open the job: rows appear in the sheet, and clicking one shows that part of the booklet underneath. In the S3 console, confirm files appeared under `jobs/<id>/`.
 5. If the job shows pages needing a page number, set them (a page's number is set once for all its rows), then confirm **Download page images** produces a zip of PNGs named like `unilag-2019-102.png`.
 6. Kill the worker mid-job to prove recovery: upload another booklet, `docker compose -f docker-compose.aws.yml restart worker` while it is `processing`; within about 10 minutes the job goes back to `queued` and completes (after 3 failed attempts it is marked failed with an explanation instead).
 7. Open `https://<API_HOST>/health` → `{"ok":true}`; `https://<API_HOST>/docs` → not found (docs are off in production).

@@ -6,7 +6,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "tsc lib/upload.ts lib/upload.test.ts lib/rows.ts lib/rows.test.ts lib/activity.ts lib/activity.test.ts --outDir .test-build --module commonjs --target es2020 --lib es2020,dom --strict --esModuleInterop --skipLibCheck --types node && node --test .test-build/upload.test.js .test-build/rows.test.js .test-build/activity.test.js"
+    "test": "tsc lib/upload.ts lib/upload.test.ts lib/sheet.ts lib/sheet.test.ts lib/activity.ts lib/activity.test.ts --outDir .test-build --module commonjs --target es2020 --lib es2020,dom --strict --esModuleInterop --skipLibCheck --types node && node --test .test-build/upload.test.js .test-build/sheet.test.js .test-build/activity.test.js"
   },
   "dependencies": {
     "next": "14.2.35",

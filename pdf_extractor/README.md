@@ -241,7 +241,7 @@ with ground truth: 45.5% -> 89.7%):
   tolerates up to 30% overlap of the narrower word (same-column words from
   different rows overlap ~98%, so the rule still separates those).
 - Name-text repairs in `parser.clean_name_text`: trailing matric numbers
-  (`... 14 PMT/14/9181`), trailing list numbers, a stray OCR'd digit in the
+  (`... 14 PMT/00/0001`), trailing list numbers, a stray OCR'd digit in the
   faculty code (`FWT1/15/1797`), fused words (`OYEKANMILekan`,
   `AlabaGbemisola`), `I`/`l`/`!`/`|` glyph confusion (`AJAY!` -> `AJAYI`,
   `lyanu` -> `Iyanu`, `ADEBIY|Adewale`), and stray digits/dots/bangs inside a

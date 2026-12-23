@@ -5,7 +5,8 @@ Two halves in one image family, deployed together:
 - **`webapp/api`** - the HTTP API **and** the worker (two containers from one image,
   `webapp/api/Dockerfile`). The worker needs Tesseract and several minutes of CPU per
   booklet, which is why this is a container on a real server, not a serverless function.
-- **`webapp/frontend`** - the Next.js review screen (`webapp/frontend/Dockerfile`).
+- **`webapp/frontend`** - the Next.js app, where each booklet is an editable
+  spreadsheet (`webapp/frontend/Dockerfile`).
 
 **To deploy to AWS, follow [`DEPLOY_AWS.md`](DEPLOY_AWS.md)** (EC2 + RDS Postgres + S3, with
 HTTPS; includes the resources to create, every step, a self-check command and the known
@@ -27,10 +28,36 @@ python -m webapp.api.test_deploy
 python -m webapp.api.test_progress
 python -m webapp.api.test_remove_rows
 python -m webapp.api.test_audit
+python -m webapp.api.test_sheet
+(cd webapp/frontend && npm test)
 ```
 
 Local development needs none of the above: with nothing set it uses SQLite and a local
-folder, and the review screen on localhost:3000 may call the API.
+folder, and the app on localhost:3000 may call the API.
+
+## The sheet
+
+A processed booklet opens as a spreadsheet, one row per person: name, matric number,
+faculty, department, course, degree, grade, distinction notes, year, year note, page,
+programme, affiliated institution and country.
+
+- Click a cell and type; it saves by itself. Arrows, Tab, Enter, Delete and copy/paste work
+  as in any spreadsheet. Shift-click a second cell in the same column and press Ctrl+D to
+  fill the first value down. After changing a heading value, the sheet offers to change the
+  rows below that had the same one.
+- **Add a row below** enters a name the tool missed. **Remove** leaves a row out of the
+  downloads and can be undone.
+- The picture under the sheet shows the booklet around the selected row.
+- Shading: orange is a name worth checking, red is a page that needs a number, blue has been
+  changed, green was added by hand.
+- **Mark as finished** records that the booklet is done. It locks nothing; nor is there any
+  locking between two people editing the same sheet.
+- **Download Excel** (or CSV) gives the 14 columns above. Every Excel cell is text, so matric
+  numbers keep leading zeros. The canonical data in `schema/` has 13 columns (no matric
+  number), so anything that imports these files needs to expect the extra one.
+- Jobs processed before this existed have an empty matric number column (the number may still
+  be inside the name) and cannot mark the row in the picture. Uploading the booklet again
+  makes a new job; corrections on the old one are not carried over.
 
 ## Creating DES accounts
 
@@ -50,10 +77,10 @@ administrator flag away.
 
 An administrator sees an **Activity** link in the top bar (nobody else does, and the API
 refuses everyone else with a 403). The page shows who did what and when - sign-ins and
-failed sign-ins, uploads, every edit with its old and new value, rows marked reviewed,
-removed or restored, page numbers set, CSV and page-image downloads, and accounts created
+failed sign-ins, uploads, every edit with its old and new value, fill-downs, rows added,
+removed or restored, page numbers set, booklets finished, downloads, and accounts created
 or reset from the command line - with filters for person, action, job and date, a count of
-the review work each person did each day, and a CSV download of whatever is filtered.
+the work each person did each day, and a CSV download of whatever is filtered.
 
 - It is **append-only**: nothing in the app edits or deletes an entry, and there is no
   route that could. (Someone with direct access to the database could - it is a normal table,
@@ -70,16 +97,14 @@ When a job is processed, every page of the booklet that has names on it is saved
 as an image (the whole page), along with a second image of just its top and
 bottom edges - where the printed page number is.
 
-- **Checking a page number.** A row flagged `page_number_uncertain` shows the
-  edge image at the top of its right-hand column, above the name snapshot (the
-  snapshot is a crop around the name and never contained the page number). Any
-  other row has a "Show the page number" link.
+- **Checking a page number.** Select a row and press **Show the page number** to see the
+  edge image under the sheet. The page cells of a page that needs a number are red.
 - **Page numbers must all be resolved before the download.** The job page shows
-  *Download page images* greyed out, with "N pages need a page number first",
-  until every page has exactly one confirmed number. "Show which" lists the pages
-  in the way, each with its edge image, an input, and **Set for all N rows** - a
-  page's number is a fact about the page, so it is set once for every row on it,
-  not row by row. Three things hold the download back: a page with no number, two
+  *Download page images* greyed out, saying how many pages still need a number,
+  until every page has exactly one confirmed number. "Show me" goes to the next
+  page in the way, says why, and shows its edge image. Typing a number in any page
+  cell sets it on every row of that booklet page: a page's number is a fact about
+  the page, not about a row. Three things hold the download back: a page with no number, two
   pages with the same number (one is wrong), and rows on a page that disagree
   about its number (some were edited, some not).
 - **The download** is one PNG per page, named like Akowe's existing page image
@@ -96,10 +121,10 @@ bottom edges - where the printed page number is.
   when (a) the two corners show different numbers, or (b) the only number it can
   read is in the other corner (so it is the neighbour's and the page's own wasn't
   read). Such a page is never filed under a number by itself - not even one the
-  sequence would fill in. It is listed under "pages that need a page number" with
+  sequence would fill in. It is counted as a page that needs a number, shown with
   what it showed ("33 in the left corner and 34 in the right corner") and the
-  number the booklet's sequence points to, which is put in the box for the
-  reviewer to check against the image and set. A number printed in a corner on
+  number the booklet's sequence points to, offered on a button ("Use 45 for this
+  page") for the reviewer to check against the image first. A number printed in a corner on
   many pages (a convocation ordinal) is ignored. Limits: it reads the bottom
   corners only, and a number it cannot read (a bold digit on a coloured tab
   often defeats OCR) is simply not seen - so the flag fires on what it saw, and
@@ -135,7 +160,7 @@ bottom edges - where the printed page number is.
 
 ## Feeding corrections back into the tool
 
-Once DES have been correcting flagged rows for a while:
+Once DES have been correcting sheets for a while:
 
 ```bash
 docker compose -f docker-compose.aws.yml exec api python -m webapp.api.mine_corrections                     # report only

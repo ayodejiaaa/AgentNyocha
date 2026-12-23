@@ -67,6 +67,13 @@ export type Job = {
   progress_note: string | null;    // what it is doing now, e.g. "Reading page 12 of 80"
   uploaded_by_name: string;
   uploaded_at: string;
+  finished_at: string | null;      // when the sheet was marked finished; locks nothing
+  finished_by_name: string;
+  // Only on the queue list: what has been done to the sheet.
+  rows_edited: number;
+  rows_added: number;
+  rows_removed: number;
+  last_edit_at: string | null;
   record_count: number;
   high_count: number;
   medium_count: number;
@@ -78,6 +85,7 @@ export type ReviewRecord = {
   job_id: number;
   row_index: number;
   name: string;
+  matric_number: string;
   faculty: string;
   department: string;
   course: string;
@@ -99,6 +107,13 @@ export type ReviewRecord = {
   // number is - for checking an uncertain page number against. null for a job
   // processed before these were kept.
   pageno_image: string | null;
+  page_image: string | null;       // the whole page, to show the booklet around the row
+  // Where the row sits on that page, as fractions of the image; null for older jobs.
+  pos_top: number | null;
+  pos_bottom: number | null;
+  pos_left: number | null;
+  pos_right: number | null;
+  added: boolean;                  // typed in by the reviewer: the tool never read it
   reviewed: boolean;
   updated_by: number | null;   // who last changed the row; null if nobody has (a high-confidence row starts "reviewed" with nobody's mark)
   removed: boolean;   // taken out of the export by a reviewer; hidden, can be put back
@@ -176,10 +191,34 @@ export function fileUrl(key: string): string {
   return `${API_URL}/files/${key}?token=${encodeURIComponent(token)}`;
 }
 
-export function exportUrl(jobId: number): string {
+export function exportUrl(jobId: number, format: "xlsx" | "csv"): string {
   const token = getToken() || "";
-  return `${API_URL}/jobs/${jobId}/export?token=${encodeURIComponent(token)}`;
+  return `${API_URL}/jobs/${jobId}/export?format=${format}&token=${encodeURIComponent(token)}`;
 }
+
+async function send<T>(path: string, method: string, body: unknown, failed: string): Promise<T> {
+  const res = await authFetch(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const reply = await res.json().catch(() => null);
+    throw new Error(typeof reply?.detail === "string" ? reply.detail : failed);
+  }
+  return res.json();
+}
+
+// A row for a graduate the tool missed, directly below another.
+export const addRow = (jobId: number, afterId: number) =>
+  send<ReviewRecord>(`/jobs/${jobId}/records`, "POST", { after_id: afterId }, "Could not add the row");
+
+// One value into one column of many rows.
+export const fillColumn = (jobId: number, field: string, value: string, recordIds: number[]) =>
+  send<{ records: number[] }>(`/jobs/${jobId}/fill`, "POST", { field, value, record_ids: recordIds }, "Could not fill those rows");
+
+export const setFinished = (jobId: number, finished: boolean) =>
+  send<Job>(`/jobs/${jobId}/finish`, "POST", { finished }, "Could not save that");
 
 export async function getPageImageStatus(jobId: number): Promise<PageImageStatus> {
   const res = await authFetch(`/jobs/${jobId}/page-images/status`);

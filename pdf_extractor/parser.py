@@ -30,11 +30,6 @@ NAME_PREFIX_JUNK = re.compile(r"^[\W_]*\d{0,4}[.\)\-]?\s*")
 # The faculty-code part tolerates a stray OCR digit after the first letter
 # ("FWT1/15/1797" for "FWT/15/1797" - seen on a real FUTA scan).
 _MATRIC_CORE = r"[A-Z][A-Z0-9]{1,5}\s*/\s*\d{2,4}\s*/\s*\d{2,7}"
-MATRIC_PREFIX = re.compile(rf"^[\W_]*{_MATRIC_CORE}[\W_]*", re.IGNORECASE)
-# Some FUTA pages print the matric number AFTER the name instead
-# ("VITALIS Miracle Utibe-Abasi 14 PMT/14/9181"), optionally preceded by a
-# list number.
-MATRIC_SUFFIX = re.compile(rf"[\s|]+(?:\d{{1,4}}[\s.|]+)?{_MATRIC_CORE}[\W_]*$", re.IGNORECASE)
 # A name never ends in digits or stray pipes ("Ekene Uchenna 1.", "Name |").
 # Requires an actual digit (or a pipe/underscore) so a legitimate period
 # after an initial ("Olusola A.") is left alone.
@@ -147,19 +142,50 @@ def is_non_name(name: str) -> bool:
     return bool(_NON_NAME.search(name.strip()))
 
 
-def clean_name_text(text: str) -> str:
-    # Order matters: a line can carry BOTH a leading list number and a
-    # matric number ("1 AGE/18/6529 SHITTU ...", the "1" a stray/repeated
-    # OCR list marker) - NAME_PREFIX_JUNK's leading-digit strip has to run
-    # first, or MATRIC_PREFIX's anchor never reaches the matric number
-    # because \W (its allowed lead-in) doesn't match a digit.
-    t = NAME_PREFIX_JUNK.sub("", text.strip(), count=1)
-    t = MATRIC_PREFIX.sub("", t, count=1)
-    t = MATRIC_SUFFIX.sub("", t, count=1)
+# Matric numbers go in their own column, wherever on the line they sit. Besides
+# the spaced "APH / 18 / 5328" form above, a token counts as one if it is a
+# slash code with at least four digits ("15/52HA001", "CVE/5/3391"), letters
+# run into a long number ("14CD017321"), or six or more digits on their own
+# ("170404012"). No name has any of these, list numbers stop at four digits,
+# and a session ("2019/2020") is excluded.
+_MATRIC_SPACED = re.compile(rf"(?<![\w/]){_MATRIC_CORE}(?![\w/])", re.IGNORECASE)
+_MATRIC_TOKEN = re.compile(
+    r"(?<![\w/])(?:[A-Z0-9]{1,8}(?:/[A-Z0-9]{1,8}){1,3}|\d{0,2}[A-Z]{2,6}\d{4,10}|\d{6,12})(?![\w/])",
+    re.IGNORECASE)
+_SESSION = re.compile(r"(?:19|20)\d\d/(?:(?:19|20)\d\d|\d\d)")
+
+
+def split_matric(text: str) -> tuple[str, str]:
+    """(the line without its matric number, the matric number or "")."""
+    found: list[str] = []
+
+    def take(m):
+        token = m.group(0)
+        if "/" in token and (sum(c.isdigit() for c in token) < 4 or _SESSION.fullmatch(token)):
+            return token
+        found.append(re.sub(r"\s+", "", token).upper())
+        return " "
+
+    rest = _MATRIC_TOKEN.sub(take, _MATRIC_SPACED.sub(take, text))
+    if found:
+        rest = re.sub(r"\s*\|+\s*", " ", rest).strip()
+    return rest, "; ".join(found)
+
+
+def clean_name_and_matric(text: str) -> tuple[str, str]:
+    """(name, matric number) from one line of a name list."""
+    t, matric = split_matric(text.strip())
+    t = NAME_PREFIX_JUNK.sub("", t.strip(), count=1)
+    if matric:
+        t = re.sub(r"^[\W_]+", "", t)
     t = TRAILING_JUNK.sub("", t)
     t = re.sub(r"\s+", " ", t).strip()
     t = _strip_gender_column(t)
-    return _split_fused_words(_fix_ocr_confusions(t))
+    return _split_fused_words(_fix_ocr_confusions(t)), matric
+
+
+def clean_name_text(text: str) -> str:
+    return clean_name_and_matric(text)[0]
 
 
 @dataclass
@@ -222,7 +248,7 @@ class HeaderState:
             self.programme = clean_header_text(text_for_field)
 
 
-CANON_FIELDS = ["name", "faculty", "department", "course", "degree", "grade",
+CANON_FIELDS = ["name", "matric_number", "faculty", "department", "course", "degree", "grade",
                 "distinction_notes", "year", "year_note", "page", "programme",
                 "affiliated_institution", "country"]
 
@@ -243,14 +269,21 @@ def parse_lines_to_records(lines, page_number, initial_state: HeaderState | None
     this one row, without having to keep every rendered page image around."""
     state = initial_state or HeaderState()
     records = []
+    lone_matrics = []   # lines that are only a matric number: a table's own matric column
 
     for line in lines:
+        # Checked before anything else: a lone matric number with a course code
+        # in it ("ECO/16/1204") would otherwise be read as a course heading.
+        rest, matric = split_matric(line.text.strip())
+        if matric and not re.search(r"[A-Za-z]{2,}", rest):
+            lone_matrics.append((line, matric))
+            continue
         cls = classify_line(line.text)
         if cls["is_header"]:
             state.apply_header(cls["field"], line.text, cls.get("value"))
             continue
 
-        name = clean_name_text(line.text)
+        name, matric = clean_name_and_matric(line.text)
         # Filter obvious noise: too short, no letters, or just a stray
         # page-number/footer digit that leaked into the column.
         if len(name) < 3 or not re.search(r"[A-Za-z]{2,}", name) or is_non_name(name):
@@ -258,6 +291,7 @@ def parse_lines_to_records(lines, page_number, initial_state: HeaderState | None
 
         record = {
             "name": name,
+            "matric_number": matric,
             "faculty": state.faculty,
             "department": state.department,
             "course": state.course or state.department,
@@ -278,4 +312,20 @@ def parse_lines_to_records(lines, page_number, initial_state: HeaderState | None
         }
         records.append(record)
 
+    _give_matrics_to_their_rows(records, lone_matrics)
     return records, state
+
+
+def _give_matrics_to_their_rows(records: list[dict], lone_matrics: list) -> None:
+    """A table prints the matric number in a column of its own, so it arrives as
+    a separate line. It belongs to the name printed level with it - the nearest
+    one across, on a page with more than one column of names."""
+    for line, matric in lone_matrics:
+        height = max(1, line.bottom - line.top)
+        middle = (line.top + line.bottom) / 2
+        level = [r for r in records if not r["matric_number"]
+                 and abs((r["_geom"]["top"] + r["_geom"]["bottom"]) / 2 - middle) <= 0.6 * height]
+        if level:
+            nearest = min(level, key=lambda r: max(r["_geom"]["left"] - line.right,
+                                                   line.left - r["_geom"]["right"], 0))
+            nearest["matric_number"] = matric

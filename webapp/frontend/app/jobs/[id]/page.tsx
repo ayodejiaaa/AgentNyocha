@@ -1,435 +1,637 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Topbar from "@/lib/Topbar";
+import ProcessingProgress from "@/lib/ProcessingProgress";
 import {
-  exportUrl, fileUrl, getJob, getPageImageStatus, getToken, pageImagesUrl, patchRecord, setPageNumber,
-  type Job, type PageImageStatus, type PageProblem, type ReviewRecord,
+  addRow, exportUrl, fileUrl, fillColumn, getJob, getPageImageStatus, getToken, pageImagesUrl, patchRecord,
+  setFinished, setPageNumber,
+  type Job, type PageImageStatus, type ReviewRecord,
 } from "@/lib/api";
-import { filterRows, rowCounts, rowTags, searchRows, type Filter } from "@/lib/rows";
+import {
+  COLUMNS, cellShade, idsBetween, insertRow, isChanged, isDoubtfulName, nextToCheck, pastedValues, reasonText,
+  rowsBelowSaying, visibleRows, windowRange, type ColumnKey,
+} from "@/lib/sheet";
 
-const EDIT_FIELDS: { key: keyof ReviewRecord; label: string }[] = [
-  { key: "faculty", label: "Faculty" },
-  { key: "department", label: "Department" },
-  { key: "course", label: "Course" },
-  { key: "degree", label: "Degree" },
-  { key: "grade", label: "Grade" },
-  { key: "distinction_notes", label: "Distinction notes" },
-  { key: "year", label: "Year" },
-  { key: "year_note", label: "Year note" },
-  { key: "programme", label: "Programme" },
-  { key: "affiliated_institution", label: "Affiliated institution" },
-  { key: "country", label: "Country" },
-];
+const ROW_HEIGHT = 30;
+const HEAD_HEIGHT = 31;
+const NUM_WIDTH = 56;
+const TOOLS_WIDTH = 74;
+const TABLE_WIDTH = NUM_WIDTH + COLUMNS.reduce((sum, c) => sum + c.width, 0) + TOOLS_WIDTH;
+const CONFIRM_ABOVE = 50;   // a fill this big is asked about first
 
-function Row({ rec, onSaved, onOpenImage }: {
-  rec: ReviewRecord;
-  onSaved: (id: number, patch: Partial<ReviewRecord>) => void;
-  onOpenImage: (src: string) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const pageIssue = rec.flag_reason === "page_number_uncertain";
-  // When the page number is the thing being asked about, its image is shown straight
-  // away; otherwise it's one click away, for checking any row's number.
-  const [showNumber, setShowNumber] = useState(pageIssue);
-  // "saving" while the request is in flight, then "saved" for a couple of
-  // seconds so there's an actual confirmation to see - a status that only
-  // ever flickered to "saving..." and vanished (the first version of this)
-  // gave no lasting sign the edit actually took, which is exactly the kind
-  // of thing worth catching before a DES is the one wondering about it.
-  const [status, setStatus] = useState<{ field: string; state: "saving" | "saved" } | null>(null);
+type Selection = { id: number; col: number };
+type Editing = { id: number; col: number; draft: string };
+type Offer = { key: ColumnKey; value: string; old: string; ids: number[] };
 
-  async function save(field: keyof ReviewRecord, value: string | boolean) {
-    if (rec[field] === value) return;
-    setStatus({ field: String(field), state: "saving" });
-    try {
-      await patchRecord(rec.id, { [field]: value } as Partial<ReviewRecord>);
-      onSaved(rec.id, { [field]: value } as Partial<ReviewRecord>);
-      setStatus({ field: String(field), state: "saved" });
-      setTimeout(() => setStatus((s) => (s?.field === String(field) ? null : s)), 2000);
-    } catch {
-      setStatus(null);
-    }
-  }
-
-  const numberBlock = rec.pageno_image ? (
-    showNumber ? (
-      <div className="snap-number">
-        <div className="snap-label">Where the page number is printed &mdash; bottom and top edge of this page</div>
-        <img loading="lazy" src={fileUrl(rec.pageno_image)} onClick={() => onOpenImage(fileUrl(rec.pageno_image!))} />
-      </div>
-    ) : (
-      <button type="button" className="link-btn" onClick={() => setShowNumber(true)}>
-        Show the page number
-      </button>
-    )
-  ) : pageIssue ? (
-    <div className="none">
-      No page-number image for this row &mdash; this booklet was processed before page images were kept.
-      Upload it again to get them.
-    </div>
-  ) : null;
-
-  if (rec.removed) {
-    return (
-      <div className="review-row removed-row">
-        <div className="idx">#{rec.row_index}</div>
-        <div className="fields">
-          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-            <span style={{ textDecoration: "line-through", color: "#888", fontWeight: 600 }}>{rec.name}</span>
-            <span className="reason">Removed: not in the export</span>
-            <button type="button" className="btn secondary" onClick={() => save("removed", false)}>Put it back</button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="review-row">
-      <div className="idx">#{rec.row_index}</div>
-      <div className="fields">
-        <span className={`badge ${rec.confidence}`}>{rec.confidence}</span>
-        {rec.flag_reason && <span className="reason">{rec.flag_reason}</span>}
-        <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-          <input
-            defaultValue={rec.name}
-            onBlur={(e) => save("name", e.target.value)}
-            style={{ fontWeight: 600, fontSize: 14, flex: 1 }}
-          />
-          <div style={{ flex: "0 0 90px" }}>
-            <input
-              defaultValue={rec.page}
-              onBlur={(e) => save("page", e.target.value)}
-              placeholder="Page"
-              title="Printed page number - Akowe's report assembly matches a client's pages by this exact number"
-              style={pageIssue ? { borderColor: "#b02a2a", background: "#fff5f5", fontWeight: 600 } : undefined}
-            />
-          </div>
-        </div>
-        {pageIssue && (
-          <div style={{ fontSize: 11, color: "#b02a2a", marginTop: 2 }}>
-            Couldn&rsquo;t confirm the printed page number for this row - check it against the page-number image
-            on the right and correct it above. This is what Akowe Verify uses to pull the right page into a report.
-          </div>
-        )}
-        <div className="save-status">
-          {status?.state === "saving" && <span>Saving {status.field}...</span>}
-          {status?.state === "saved" && <span className="ok">&#10003; Saved</span>}
-          {!status && <span className="hint">Changes save automatically when you click away from a field.</span>}
-        </div>
-
-        <label className="reviewed-toggle">
-          <input type="checkbox" defaultChecked={rec.reviewed} onChange={(e) => save("reviewed", e.target.checked)} />
-          <span>
-            <b>Mark as reviewed</b>
-            <br />
-            <span className="reviewed-hint">
-              Tick this once you&rsquo;ve checked this row against the snapshot - whether or not you changed
-              anything. It just tracks your progress through the queue; it doesn&rsquo;t affect the export.
-            </span>
-          </span>
-        </label>
-
-        <button type="button" className="link" style={{ fontSize: 11, color: "#888", background: "none", border: "none", cursor: "pointer", padding: 0, marginTop: 8 }}
-                onClick={() => setExpanded((v) => !v)}>
-          {expanded ? "Hide other fields" : "Edit other fields (faculty, degree, grade, ...)"}
-        </button>
-        <button type="button" className="link-btn remove-btn"
-                title="Takes this row out of the export. For a leftover piece of a name that is already on another row. You can put it back."
-                onClick={() => save("removed", true)}>
-          Remove this row
-        </button>
-        {expanded && (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 10px" }}>
-            {EDIT_FIELDS.map(({ key, label }) => (
-              <div key={String(key)}>
-                <label>{label}</label>
-                <input defaultValue={String(rec[key] ?? "")} onBlur={(e) => save(key, e.target.value)} />
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-      <div className="snap">
-        {pageIssue && numberBlock}
-        {rec.review_image ? (
-          <img loading="lazy" src={fileUrl(rec.review_image)} onClick={() => onOpenImage(fileUrl(rec.review_image!))} />
-        ) : (
-          <div className="none">no snapshot</div>
-        )}
-        {!pageIssue && numberBlock}
-      </div>
-    </div>
-  );
+function columnLabel(key: ColumnKey): string {
+  return COLUMNS.find((c) => c.key === key)!.label.toLowerCase();
 }
 
-function ProblemPage({ problem, onOpenImage, onSet, onShowRows }: {
-  problem: PageProblem;
-  onOpenImage: (src: string) => void;
-  onSet: (pageId: number, page: string) => void;
-  onShowRows: () => void;
-}) {
-  // The booklet's sequence may point to the number; it is only put in the box,
-  // and counts for nothing until the reviewer has looked at the image and pressed Set.
-  const [value, setValue] = useState(problem.suggested || "");
-  const [state, setState] = useState<{ kind: "idle" | "saving" | "error"; message?: string }>({ kind: "idle" });
+/** The booklet around the selected row. */
+function Picture({ row, showNumber, onEnlarge }: { row: ReviewRecord; showNumber: boolean; onEnlarge: (src: string) => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const image = useRef<HTMLImageElement>(null);
+  const [loaded, setLoaded] = useState("");   // the highlight waits for the picture it belongs on
 
-  async function apply() {
-    setState({ kind: "saving" });
-    try {
-      const res = await setPageNumber(problem.page_id, value);
-      setState({ kind: "idle" });
-      onSet(problem.page_id, res.page);
-    } catch (e) {
-      setState({ kind: "error", message: e instanceof Error ? e.message : "Could not set the page number" });
-    }
+  function centre() {
+    if (!box.current || !image.current || row.pos_top === null || row.pos_bottom === null) return;
+    const middle = ((row.pos_top + row.pos_bottom) / 2) * image.current.clientHeight;
+    box.current.scrollTop = middle - box.current.clientHeight / 2;
   }
+  // Moving between rows of one page keeps the same image, which does not load again.
+  useEffect(() => { if (image.current?.complete) centre(); }, [row.id, showNumber]);
 
+  const strip = showNumber ? row.pageno_image : null;
+  // A booklet processed before row positions were kept can't be scrolled to the row, so where it
+  // has a close-up of the row, that is shown instead of the whole page.
+  const whole = !strip && !(row.pos_top === null && row.review_image) ? row.page_image : null;
+  const key = strip || whole || row.review_image;
+  if (!key) {
+    return <div className="picture"><div className="none">No picture: this booklet was processed before pictures were kept.</div></div>;
+  }
+  const marked = whole && loaded === key && row.pos_top !== null && row.pos_bottom !== null && row.pos_left !== null && row.pos_right !== null;
   return (
-    <div className="problem-page">
-      <div className="problem-text">
-        <div style={{ fontWeight: 600 }}>{problem.where}</div>
-        <div style={{ fontSize: 12, color: "#b02a2a", margin: "2px 0 8px" }}>{problem.detail}</div>
-        {problem.suggested && (
-          <div style={{ fontSize: 12, color: "#666", marginBottom: 6 }}>
-            Suggested: <b>{problem.suggested}</b> - filled in below, not saved until you press Set.
-          </div>
-        )}
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <input
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter" && value.trim()) apply(); }}
-            placeholder={problem.label ? `now ${problem.label}` : "Page no."}
-            inputMode="numeric"
-            style={{ width: 90, padding: "5px 7px", border: "1px solid #ccc", borderRadius: 4, fontSize: 13 }}
-            aria-label={`Page number for ${problem.where}`}
-          />
-          <button type="button" className="btn" disabled={!value.trim() || state.kind === "saving"} onClick={apply}>
-            {state.kind === "saving" ? "Saving..." : `Set for all ${problem.records} rows`}
-          </button>
-          <button type="button" className="link-btn" style={{ marginBottom: 0 }} onClick={onShowRows}>Show these rows</button>
-        </div>
-        {state.kind === "error" && <div style={{ fontSize: 12, color: "#b02a2a", marginTop: 4 }}>{state.message}</div>}
-      </div>
-      <div className="problem-image">
-        {problem.number_image ? (
-          <img loading="lazy" src={fileUrl(problem.number_image)} onClick={() => onOpenImage(fileUrl(problem.number_image!))} />
-        ) : (
-          <div className="none">no image</div>
+    <div className="picture" ref={box}>
+      <div className="sheet-of-page">
+        {/* keyed so that the previous picture never stays on screen under the next one's highlight */}
+        <img key={key} ref={image} src={fileUrl(key)} alt="The booklet page" onClick={() => onEnlarge(fileUrl(key))}
+             onLoad={() => { setLoaded(key); centre(); }} />
+        {marked && (
+          <div className="mark" style={{
+            top: `${row.pos_top! * 100}%`, height: `${(row.pos_bottom! - row.pos_top!) * 100}%`,
+            left: `${row.pos_left! * 100}%`, width: `${(row.pos_right! - row.pos_left!) * 100}%`,
+          }} />
         )}
       </div>
     </div>
   );
 }
 
-export default function ReviewPage() {
+export default function SheetPage() {
   const params = useParams();
   const jobId = Number(params.id);
   const [job, setJob] = useState<Job | null>(null);
-  const [pageStatus, setPageStatus] = useState<PageImageStatus | null>(null);
-  const [showProblems, setShowProblems] = useState(false);
-  const [pageFilter, setPageFilter] = useState<number | null>(null); // show only the rows on this page
   const [records, setRecords] = useState<ReviewRecord[]>([]);
-  const [filter, setFilter] = useState<Filter>("flagged");
-  const [lastRemoved, setLastRemoved] = useState<number | null>(null);
-  const [find, setFind] = useState("");                       // the whole-job search
-  const [focusId, setFocusId] = useState<number | null>(null);  // one row opened from the search
-  const [search, setSearch] = useState("");
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [pageStatus, setPageStatus] = useState<PageImageStatus | null>(null);
+  const [query, setQuery] = useState("");
+  const [showRemoved, setShowRemoved] = useState(false);
+  const [sel, setSel] = useState<Selection | null>(null);
+  const [anchor, setAnchor] = useState<number | null>(null);   // the other end of a selected run, same column
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const [saving, setSaving] = useState(0);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [message, setMessage] = useState("");
+  const [offer, setOffer] = useState<Offer | null>(null);
+  const [lastRemoved, setLastRemoved] = useState<number | null>(null);
+  const [showNumber, setShowNumber] = useState(false);
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [view, setView] = useState({ top: 0, height: 600 });
+
+  const grid = useRef<HTMLDivElement>(null);
+  const rowsRef = useRef<ReviewRecord[]>([]);          // the newest rows, for work done after a save returns
+  const editRef = useRef<Editing | null>(null);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+
+  function update(change: (rows: ReviewRecord[]) => ReviewRecord[]) {
+    rowsRef.current = change(rowsRef.current);
+    setRecords(rowsRef.current);
+  }
+  const patchRows = (ids: Set<number>, patch: Partial<ReviewRecord>) =>
+    update((rows) => rows.map((r) => (ids.has(r.id) ? { ...r, ...patch } : r)));
+  const putBack = (before: Map<number, string>, key: ColumnKey) =>
+    update((rows) => rows.map((r) => (before.has(r.id) ? { ...r, [key]: before.get(r.id)! } : r)));
+
+  const ready = job?.status === "ready";
 
   useEffect(() => {
     if (!getToken()) {
       window.location.href = "/login";
       return;
     }
-    getJob(jobId)
-      .then(({ job, records }) => { setJob(job); setRecords(records); })
-      .catch((e) => setError(e.message || "Failed to load"));
-    refreshPageStatus();
+    let timer: ReturnType<typeof setTimeout>;
+    const load = () => getJob(jobId)
+      .then(({ job, records }) => {
+        setJob(job);
+        rowsRef.current = records;
+        setRecords(records);
+        if (job.status === "ready") refreshPageStatus();
+        else if (job.status !== "failed") timer = setTimeout(load, 5000);
+      })
+      .catch((e) => setLoadError(e.message || "Failed to load"));
+    load();
+    return () => clearTimeout(timer);
   }, [jobId]);
 
   function refreshPageStatus() {
     getPageImageStatus(jobId).then(setPageStatus).catch(() => setPageStatus(null));
   }
 
-  function onSaved(id: number, patch: Partial<ReviewRecord>) {
-    setRecords((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-    if ("page" in patch) refreshPageStatus(); // a single row's page value can create or clear a problem
-    if ("removed" in patch) {
-      refreshPageStatus();                     // taking a row out (or back) can clear or create a page-number problem
-      setLastRemoved(patch.removed ? id : null);
-    }
+  // Changes are sent one at a time, in the order they were made.
+  function enqueue(task: () => Promise<void>) {
+    setSaving((n) => n + 1);
+    queue.current = queue.current
+      .then(task)
+      .catch((e) => setError(`Not saved: ${e instanceof Error ? e.message : "the server could not be reached"}`))
+      .finally(() => setSaving((n) => n - 1));
   }
 
-  // Undo for the row just removed. The notice goes away by itself after a while.
-  function undoRemove(id: number) {
-    patchRecord(id, { removed: false }).then(() => onSaved(id, { removed: false })).catch(() => {});
-  }
+  useEffect(() => {
+    if (saving === 0) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [saving]);
+
   useEffect(() => {
     if (lastRemoved === null) return;
     const t = setTimeout(() => setLastRemoved(null), 15000);
     return () => clearTimeout(t);
   }, [lastRemoved]);
 
-  // A page-level number was set on the server for every row of the page - mirror it here.
-  function onPageSet(pageId: number, page: string) {
-    setRecords((prev) => prev.map((r) => (r.page_id === pageId ? { ...r, page } : r)));
-    refreshPageStatus();
+  const rows = useMemo(() => visibleRows(records, query, showRemoved), [records, query, showRemoved]);
+  const problems = useMemo(() => new Map((pageStatus?.ready ? [] : pageStatus?.problems ?? []).map((p) => [p.page_id, p])), [pageStatus]);
+  const problemPages = useMemo(() => new Set(problems.keys()), [problems]);
+  const removedCount = useMemo(() => records.filter((r) => r.removed).length, [records]);
+
+  const selIndex = sel ? rows.findIndex((r) => r.id === sel.id) : -1;
+  const current = selIndex >= 0 ? rows[selIndex] : null;
+  const key = sel ? COLUMNS[sel.col].key : null;
+  const anchorIndex = anchor === null ? -1 : rows.findIndex((r) => r.id === anchor);
+  const runIds = sel && selIndex >= 0 ? idsBetween(rows, anchorIndex >= 0 ? anchorIndex : selIndex, selIndex) : [];
+  const run = useMemo(() => new Set(runIds.length > 1 ? runIds : []), [runIds.join(",")]);
+
+  // Keep the list's height known, so only the rows in view are drawn.
+  useEffect(() => {
+    const el = grid.current;
+    if (!el) return;
+    const measure = () => setView((v) => ({ ...v, height: el.clientHeight }));
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [ready]);
+
+  // Bring the selected cell into view, clear of the pinned row numbers and names.
+  useEffect(() => {
+    const el = grid.current;
+    if (!el || !sel || selIndex < 0) return;
+    const top = selIndex * ROW_HEIGHT;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (top + ROW_HEIGHT > el.scrollTop + el.clientHeight - HEAD_HEIGHT) el.scrollTop = top + ROW_HEIGHT - el.clientHeight + HEAD_HEIGHT + 2;
+    if (sel.col === 0) return;
+    const pinned = NUM_WIDTH + COLUMNS[0].width;
+    const left = NUM_WIDTH + COLUMNS.slice(0, sel.col).reduce((sum, c) => sum + c.width, 0);
+    const width = COLUMNS[sel.col].width;
+    if (left - el.scrollLeft < pinned) el.scrollLeft = left - pinned;
+    else if (left + width > el.scrollLeft + el.clientWidth) el.scrollLeft = left + width - el.clientWidth;
+  }, [sel?.id, sel?.col]);
+
+  useEffect(() => { setShowNumber(current !== null && key === "page"); }, [current?.id, key]);
+
+  function select(index: number, col: number, extend = false) {
+    if (!rows.length) return;
+    const i = Math.min(rows.length - 1, Math.max(0, index));
+    const c = Math.min(COLUMNS.length - 1, Math.max(0, col));
+    if (extend && sel && sel.col === c) setAnchor((a) => a ?? sel.id);
+    else setAnchor(null);
+    setSel({ id: rows[i].id, col: c });
   }
 
-  const counts = useMemo(() => rowCounts(records), [records]);
-  const found = useMemo(() => searchRows(records, find), [records, find]);
-  const visible = useMemo(
-    () => (focusId !== null ? records.filter((r) => r.id === focusId) : filterRows(records, filter, search, pageFilter)),
-    [records, filter, search, pageFilter, focusId]);
+  const focusGrid = () => grid.current?.focus({ preventScroll: true });
 
-  // Show one row from the search results, where it can be read against its snapshot and edited.
-  function openRow(id: number) {
-    setFocusId(id);
-    setPageFilter(null);
-    setTimeout(() => document.getElementById("rows-start")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+  // ---- changing cells ----
+
+  function commit(id: number, column: ColumnKey, value: string) {
+    const rec = rowsRef.current.find((r) => r.id === id);
+    if (!rec || rec.removed || rec[column] === value) return;
+    setError("");
+    setMessage("");
+    setOffer(null);
+
+    // A page number belongs to the page, so it is set on every row printed on it.
+    if (column === "page" && rec.page_id !== null) {
+      const typed = value.trim();
+      if (!/^\d{1,3}$/.test(typed) || Number(typed) === 0) {
+        setError("A page number is 1 to 3 digits, for example 45. Nothing was changed.");
+        return;
+      }
+      const pageId = rec.page_id;
+      const page = String(Number(typed));
+      const before = new Map(rowsRef.current.filter((r) => r.page_id === pageId).map((r) => [r.id, r.page]));
+      patchRows(new Set(before.keys()), { page });
+      enqueue(async () => {
+        try {
+          await setPageNumber(pageId, page);
+        } catch (e) {
+          putBack(before, "page");
+          throw e;
+        }
+        if (before.size > 1) setMessage(`Page ${page} set on all ${before.size} rows of that booklet page.`);
+        refreshPageStatus();
+      });
+      return;
+    }
+
+    const old = rec[column];
+    const below = rowsBelowSaying(rowsRef.current, id, column, old);
+    patchRows(new Set([id]), { [column]: value });
+    enqueue(async () => {
+      try {
+        await patchRecord(id, { [column]: value } as Partial<ReviewRecord>);
+      } catch (e) {
+        putBack(new Map([[id, old]]), column);
+        throw e;
+      }
+      if (column === "page") refreshPageStatus();
+    });
+    if (below.length) setOffer({ key: column, value, old, ids: below });
   }
 
-  if (error) {
+  function fill(ids: number[], column: ColumnKey, value: string) {
+    if (column === "page") {
+      setMessage("Type the page number in one row: it is set on the whole page.");
+      return;
+    }
+    const before = new Map(rowsRef.current.filter((r) => ids.includes(r.id) && r[column] !== value).map((r) => [r.id, r[column]]));
+    if (!before.size) return;
+    if (before.size > CONFIRM_ABOVE && !window.confirm(`Change the ${columnLabel(column)} on ${before.size} rows?`)) return;
+    setError("");
+    setOffer(null);
+    patchRows(new Set(before.keys()), { [column]: value });
+    enqueue(async () => {
+      try {
+        await fillColumn(jobId, column, value, Array.from(before.keys()));
+      } catch (e) {
+        putBack(before, column);
+        throw e;
+      }
+      setMessage(`Changed the ${columnLabel(column)} on ${before.size} row${before.size === 1 ? "" : "s"}.`);
+    });
+  }
+
+  function fillDown() {
+    if (!sel || !key || runIds.length < 2) return;
+    const top = rowsRef.current.find((r) => r.id === runIds[0]);
+    if (top) fill(runIds.slice(1), key, top[key]);
+  }
+
+  function startEdit(id: number, col: number, draft?: string) {
+    const rec = rowsRef.current.find((r) => r.id === id);
+    if (!rec || rec.removed) return;
+    editRef.current = { id, col, draft: draft ?? rec[COLUMNS[col].key] };
+    setEditing(editRef.current);
+  }
+
+  function endEdit(save: boolean) {
+    const edit = editRef.current;
+    if (!edit) return;
+    editRef.current = null;
+    setEditing(null);
+    if (save) commit(edit.id, COLUMNS[edit.col].key, edit.draft);
+  }
+
+  // ---- changing rows ----
+
+  function add() {
+    if (!current) return;
+    const afterId = current.id;
+    setError("");
+    setQuery("");
+    enqueue(async () => {
+      const added = await addRow(jobId, afterId);
+      update((all) => insertRow(all, added));
+      setSel({ id: added.id, col: 0 });
+      setAnchor(null);
+      editRef.current = { id: added.id, col: 0, draft: "" };
+      setEditing(editRef.current);
+      refreshPageStatus();
+    });
+  }
+
+  function setRemoved(id: number, removed: boolean) {
+    setError("");
+    patchRows(new Set([id]), { removed });
+    setLastRemoved(removed ? id : null);
+    setOffer(null);
+    enqueue(async () => {
+      try {
+        await patchRecord(id, { removed });
+      } catch (e) {
+        patchRows(new Set([id]), { removed: !removed });
+        throw e;
+      }
+      refreshPageStatus();
+    });
+    focusGrid();
+  }
+
+  function toggleFinished() {
+    if (!job) return;
+    const finished = !job.finished_at;
+    enqueue(async () => { setJob(await setFinished(jobId, finished)); });
+  }
+
+  function goToNext() {
+    const next = nextToCheck(rows, selIndex, problemPages);
+    if (!next) {
+      setMessage("Nothing is left shaded for checking.");
+      return;
+    }
+    select(next.index, COLUMNS.findIndex((c) => c.key === next.key));
+    focusGrid();
+  }
+
+  function goToPageProblem() {
+    const start = current?.page_id ?? null;
+    const from = selIndex < 0 ? 0 : selIndex;
+    for (let step = 0; step < rows.length; step++) {
+      const index = (from + step) % rows.length;
+      const pageId = rows[index].page_id;
+      if (!rows[index].removed && pageId !== null && problemPages.has(pageId) && (pageId !== start || problemPages.size === 1)) {
+        select(index, COLUMNS.findIndex((c) => c.key === "page"));
+        focusGrid();
+        return;
+      }
+    }
+    setQuery("");   // the page's rows are hidden by a search
+  }
+
+  // ---- keyboard and clipboard ----
+
+  function onGridKey(e: React.KeyboardEvent) {
+    if (editRef.current || e.target !== grid.current) return;
+    if (!sel || selIndex < 0 || !current || !key) {
+      if (["ArrowDown", "ArrowRight", "Enter", "Tab"].includes(e.key) && rows.length) { e.preventDefault(); select(0, 0); }
+      return;
+    }
+    const move = (dr: number, dc: number, extend = false) => { e.preventDefault(); select(selIndex + dr, sel.col + dc, extend); };
+    if (e.key === "ArrowDown") return move(e.ctrlKey || e.metaKey ? rows.length : 1, 0, e.shiftKey);
+    if (e.key === "ArrowUp") return move(e.ctrlKey || e.metaKey ? -rows.length : -1, 0, e.shiftKey);
+    if (e.key === "ArrowLeft") return move(0, -1);
+    if (e.key === "ArrowRight") return move(0, 1);
+    if (e.key === "Tab") return move(0, e.shiftKey ? -1 : 1);
+    if (e.key === "Home") return move(0, -COLUMNS.length);
+    if (e.key === "End") return move(0, COLUMNS.length);
+    if (e.key === "PageDown") return move(Math.floor(view.height / ROW_HEIGHT) - 1, 0);
+    if (e.key === "PageUp") return move(-(Math.floor(view.height / ROW_HEIGHT) - 1), 0);
+    if (e.key === "Enter" || e.key === "F2") { e.preventDefault(); startEdit(sel.id, sel.col); return; }
+    if (e.key === "Escape") { setAnchor(null); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") { e.preventDefault(); fillDown(); return; }
+    if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      if (key === "page") return;
+      if (runIds.length > 1) fill(runIds, key, "");
+      else commit(current.id, key, "");
+      return;
+    }
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); startEdit(sel.id, sel.col, e.key); }
+  }
+
+  function onCopy(e: React.ClipboardEvent) {
+    if (editRef.current || !key || !current) return;
+    const ids = runIds.length > 1 ? runIds : [current.id];
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", ids.map((id) => rowsRef.current.find((r) => r.id === id)?.[key] ?? "").join("\n"));
+  }
+
+  function onPaste(e: React.ClipboardEvent) {
+    if (editRef.current || !key || !current) return;
+    e.preventDefault();
+    const values = pastedValues(e.clipboardData.getData("text/plain"));
+    if (values.length === 1) {
+      if (runIds.length > 1) fill(runIds, key, values[0]);
+      else commit(current.id, key, values[0]);
+      return;
+    }
+    if (key === "page") {
+      setMessage("Type page numbers one page at a time.");
+      return;
+    }
+    const start = runIds.length > 1 ? rows.findIndex((r) => r.id === runIds[0]) : selIndex;
+    const targets = rows.slice(start).filter((r) => !r.removed).slice(0, values.length);
+    if (targets.length > CONFIRM_ABOVE && !window.confirm(`Paste over the ${columnLabel(key)} on ${targets.length} rows?`)) return;
+    targets.forEach((r, i) => commit(r.id, key, values[i]));
+    setOffer(null);   // the pasted rows below are the answer to "change them too?"
+  }
+
+  function onEditKey(e: React.KeyboardEvent) {
+    const edit = editRef.current;
+    if (!edit) return;
+    const index = rows.findIndex((r) => r.id === edit.id);
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      endEdit(true);
+      if (e.key === "Enter") select(index + (e.shiftKey ? -1 : 1), edit.col);
+      else select(index, edit.col + (e.shiftKey ? -1 : 1));
+      focusGrid();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      endEdit(false);
+      focusGrid();
+    }
+  }
+
+  // ---- the screen ----
+
+  if (loadError) return <div><Topbar /><div className="container"><div className="card error">{loadError}</div></div></div>;
+  if (!job) return <div><Topbar /><div className="container">Loading...</div></div>;
+  if (job.status !== "ready") {
     return (
-      <div><Topbar /><div className="container"><div className="card error">{error}</div></div></div>
+      <div>
+        <Topbar crumb={`${job.university} ${job.year}`} />
+        <div className="container">
+          <div className="card">
+            {job.status === "failed"
+              ? <div className="error">This booklet could not be read. {job.error_message?.split("\n")[0]}</div>
+              : <><p>This booklet is still being read. The sheet opens here when it is ready.</p><ProcessingProgress job={job} /></>}
+          </div>
+        </div>
+      </div>
     );
   }
-  if (!job) {
-    return <div><Topbar /><div className="container">Loading...</div></div>;
-  }
 
-  const filters: { key: Filter; label: string; count: number }[] = [
-    { key: "flagged", label: "Needs review", count: counts.needsReview },
-    { key: "low", label: "Low", count: counts.low },
-    { key: "medium", label: "Medium", count: counts.medium },
-    { key: "high", label: "High", count: counts.high },
-    { key: "all", label: "All", count: counts.all },
-    { key: "reviewed", label: "Reviewed", count: counts.reviewed },
-    { key: "edited", label: "Edited", count: counts.edited },
-    ...(counts.removed > 0 ? [{ key: "removed" as Filter, label: "Removed", count: counts.removed }] : []),
-  ];
+  const [first, last] = windowRange(view.top, view.height, ROW_HEIGHT, rows.length);
+  const problem = current?.page_id != null ? problems.get(current.page_id) : undefined;
+  const changed = current && key && isChanged(current, key);
+  const keptCount = records.length - removedCount;
 
   return (
-    <div>
+    <div className="sheet-screen">
       <Topbar crumb={`${job.university} ${job.year}`} />
-      <div className="container">
-        <div className="card" style={{ display: "flex", alignItems: "center", gap: 16 }}>
-          <div>
-            <div style={{ fontWeight: 700 }}>{job.university} {job.year}</div>
-            <div style={{ fontSize: 12, color: "#888" }}>{job.filenames.join(", ")}</div>
-          </div>
-          <div style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
-            {pageStatus?.available && (pageStatus.ready ? (
-              <a className="btn secondary" href={pageImagesUrl(jobId)}
-                 title="One PNG per page, named by its printed page number, with a manifest.csv">
-                Download page images ({pageStatus.pages})
-              </a>
-            ) : (
-              <>
-                <span className="btn secondary disabled" aria-disabled="true"
-                      title="Every page needs one confirmed page number first">Download page images</span>
-                <button type="button" className="link-btn" style={{ marginBottom: 0, color: "#b02a2a" }}
-                        onClick={() => setShowProblems((v) => !v)}>
-                  {pageStatus.problems.length === 0
-                    ? "No pages to download"
-                    : `${pageStatus.problems.length} page${pageStatus.problems.length === 1 ? "" : "s"} need a page number first - ${showProblems ? "hide" : "show which"}`}
-                </button>
-              </>
-            ))}
-            <a className="btn secondary" href={exportUrl(jobId)}>
-              Export clean copy
-            </a>
-          </div>
+
+      <div className="sheet-bar">
+        <div className="title">
+          <b>{job.university} {job.year}</b> &middot; {keptCount} rows
+          <div>Uploaded by {job.uploaded_by_name} &middot; {job.filenames.join(", ")}</div>
         </div>
+        <span className={`saved-state ${saving ? "busy" : ""}`} role="status">{saving ? "Saving..." : "\u2713 Saved"}</span>
+        <input className="sheet-search" value={query} placeholder="Find a name or matric number" aria-label="Find a name or matric number"
+               onChange={(e) => { setQuery(e.target.value); setAnchor(null); if (grid.current) grid.current.scrollTop = 0; }} />
+        <button type="button" className="btn secondary" onClick={goToNext} title="Go to the next shaded cell">Next to check</button>
+        {removedCount > 0 && (
+          <label><input type="checkbox" checked={showRemoved} onChange={(e) => setShowRemoved(e.target.checked)} /> Show removed ({removedCount})</label>
+        )}
+        <button type="button" className={`btn ${job.finished_at ? "secondary" : ""}`} onClick={toggleFinished}>
+          {job.finished_at ? "\u2713 Finished \u00b7 reopen" : "Mark as finished"}
+        </button>
+        <a className="btn secondary" href={exportUrl(jobId, "xlsx")}>Download Excel</a>
+        <a className="link-btn" href={exportUrl(jobId, "csv")}>CSV</a>
+        {pageStatus?.available && (pageStatus.ready
+          ? <a className="btn secondary" href={pageImagesUrl(jobId)} title="One PNG per page, named by its printed page number, with a manifest.csv">
+              Download page images ({pageStatus.pages})
+            </a>
+          : <span className="btn secondary" aria-disabled="true" style={{ opacity: 0.45, cursor: "not-allowed" }}
+                  title="Every page needs one page number first">Download page images</span>)}
+      </div>
 
-        {pageStatus?.available && !pageStatus.ready && showProblems && pageStatus.problems.length > 0 && (
-          <div className="card">
-            <div style={{ fontWeight: 700, marginBottom: 4 }}>Pages that need a page number</div>
-            <div style={{ fontSize: 12, color: "#666", marginBottom: 10 }}>
-              The page images are named by page number, so each page needs exactly one. Check the number against the
-              image (the bottom and top edge of the page), type it, and set it for the whole page - you don&rsquo;t
-              need to edit the rows. The download unlocks when every page here is done.
-            </div>
-            {pageStatus.problems.map((p) => (
-              <ProblemPage key={p.page_id} problem={p} onOpenImage={setLightbox} onSet={onPageSet}
-                           onShowRows={() => { setPageFilter(p.page_id); setFilter("all"); setFocusId(null); window.scrollTo({ top: 0 }); }} />
+      {error && <div className="notice bad" role="alert">{error}
+        <button type="button" className="link-btn" onClick={() => setError("")}>Dismiss</button></div>}
+      {pageStatus?.available && !pageStatus.ready && pageStatus.problems.length > 0 && (
+        <div className="notice warn">
+          {pageStatus.problems.length} booklet page{pageStatus.problems.length === 1 ? " needs" : "s need"} a page number
+          before the page images can be downloaded.
+          <button type="button" className="btn secondary" onClick={goToPageProblem}>Show me</button>
+        </div>
+      )}
+      {offer && (
+        <div className="notice" role="status">
+          {offer.ids.length} row{offer.ids.length === 1 ? "" : "s"} below still {offer.ids.length === 1 ? "has" : "have"}{" "}
+          {columnLabel(offer.key)} &ldquo;{offer.old || "(blank)"}&rdquo;.
+          <button type="button" className="btn secondary" onClick={() => { fill(offer.ids, offer.key, offer.value); setOffer(null); focusGrid(); }}>
+            Change {offer.ids.length === 1 ? "it" : "them"} too
+          </button>
+          <button type="button" className="link-btn" onClick={() => { setOffer(null); focusGrid(); }}>No</button>
+        </div>
+      )}
+      {lastRemoved !== null && (
+        <div className="notice" role="status">
+          Row {records.find((r) => r.id === lastRemoved)?.row_index! + 1} is left out of the downloads.
+          <button type="button" className="link-btn" onClick={() => setRemoved(lastRemoved, false)}>Undo</button>
+        </div>
+      )}
+      {message && <div className="notice" role="status">{message}
+        <button type="button" className="link-btn" onClick={() => setMessage("")}>OK</button></div>}
+
+      <div className="grid" ref={grid} tabIndex={0} role="grid" aria-label="Extracted records"
+           onKeyDown={onGridKey} onCopy={onCopy} onPaste={onPaste}
+           onScroll={(e) => {
+             const top = e.currentTarget.scrollTop;
+             setView((v) => ({ ...v, top }));
+             // Scrolling the row being typed in out of view would take its box away: save it first.
+             const edit = editRef.current;
+             if (!edit) return;
+             const [from, to] = windowRange(top, view.height, ROW_HEIGHT, rows.length);
+             const index = rows.findIndex((r) => r.id === edit.id);
+             if (index < from || index >= to) { endEdit(true); focusGrid(); }
+           }}>
+        <table style={{ width: TABLE_WIDTH }}>
+          <colgroup>
+            <col style={{ width: NUM_WIDTH }} />
+            {COLUMNS.map((c) => <col key={c.key} style={{ width: c.width }} />)}
+            <col style={{ width: TOOLS_WIDTH }} />
+          </colgroup>
+          <thead>
+            <tr>
+              <th className="num">#</th>
+              {COLUMNS.map((c) => <th key={c.key} className={`col-${c.key}`}>{c.label}</th>)}
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {first > 0 && <tr className="spacer"><td colSpan={COLUMNS.length + 2} style={{ height: first * ROW_HEIGHT }} /></tr>}
+            {rows.slice(first, last).map((r) => (
+              <tr key={r.id} className={r.removed ? "removed" : r.added ? "added" : ""}>
+                <td className="num">{r.row_index + 1}</td>
+                {COLUMNS.map((c, col) => {
+                  const shade = r.removed ? "" : cellShade(r, c.key, problemPages);
+                  const selected = sel?.id === r.id && sel.col === col;
+                  const inRange = sel?.col === col && run.has(r.id);
+                  const isEditing = editing?.id === r.id && editing.col === col;
+                  const tip = shade === "changed" ? `The tool read: ${r.original_fields[c.key] || "(blank)"}`
+                    : shade === "doubt" ? reasonText(r.flag_reason) : r[c.key];
+                  return (
+                    <td key={c.key} title={tip} aria-selected={selected}
+                        className={`col-${c.key} ${shade} ${selected ? "selected" : ""} ${inRange ? "in-range" : ""} ${isEditing ? "editing" : ""}`}
+                        onMouseDown={(e) => {
+                          if (isEditing) return;
+                          e.preventDefault();
+                          endEdit(true);
+                          select(rows.indexOf(r), col, e.shiftKey);
+                          focusGrid();
+                        }}
+                        onDoubleClick={() => startEdit(r.id, col)}>
+                      {isEditing ? (
+                        <input autoFocus value={editing.draft} aria-label={`${c.label}, row ${r.row_index + 1}`}
+                               onChange={(e) => { editRef.current = { ...editing, draft: e.target.value }; setEditing(editRef.current); }}
+                               onBlur={() => endEdit(true)} onKeyDown={onEditKey} />
+                      ) : r[c.key]}
+                    </td>
+                  );
+                })}
+                <td className="row-tools">
+                  <button type="button" className="link-btn" tabIndex={-1}
+                          title={r.removed ? "Put this row back into the downloads" : "Leave this row out of the downloads. It can be put back."}
+                          onClick={() => setRemoved(r.id, !r.removed)}>
+                    {r.removed ? "Put back" : "Remove"}
+                  </button>
+                </td>
+              </tr>
             ))}
-          </div>
-        )}
+            {last < rows.length && <tr className="spacer"><td colSpan={COLUMNS.length + 2} style={{ height: (rows.length - last) * ROW_HEIGHT }} /></tr>}
+          </tbody>
+        </table>
+        {rows.length === 0 && <div className="container">No rows match.</div>}
+      </div>
 
-        {pageFilter !== null && (
-          <div className="card" style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <span style={{ fontSize: 13 }}>Showing only the {visible.length} rows on one page.</span>
-            <button type="button" className="btn secondary" onClick={() => setPageFilter(null)}>Show all rows</button>
-          </div>
-        )}
-
-        <div className="card find-card">
-          <label className="find-label" htmlFor="find-anywhere">Find a name anywhere in this job</label>
-          <input id="find-anywhere" className="find-input" value={find} onChange={(e) => setFind(e.target.value)}
-                 placeholder="e.g. Samuel. Searches every row: high confidence, reviewed, edited and removed." autoComplete="off" />
-          {find.trim() && (
-            <div className="find-results">
-              <div className="find-count">
-                {found.total === 0 ? "No row in this job has that name."
-                  : `${found.total} row${found.total === 1 ? "" : "s"} match${found.total === 1 ? "es" : ""}`
-                    + (found.total > found.matches.length ? ` - showing the first ${found.matches.length}; type more of the name to narrow it` : "")}
-              </div>
-              {found.matches.map((r) => (
-                <div className="find-row" key={r.id}>
-                  <span className="find-idx">#{r.row_index}</span>
-                  <span className="find-name">{r.name}</span>
-                  <span className="find-page">{r.page ? `page ${r.page}` : ""}</span>
-                  <span className={`badge ${r.confidence}`}>{r.confidence}</span>
-                  {rowTags(r).map((t) => <span key={t} className={`tag tag-${t.toLowerCase()}`}>{t}</span>)}
-                  <button type="button" className="link-btn find-open" onClick={() => openRow(r.id)}>Open row</button>
-                </div>
-              ))}
-            </div>
+      <div className="panel">
+        <div className="panel-info">
+          {!current || !key ? (
+            <p>Click a cell to see the booklet around that row. Type to change it; it saves by itself.
+              Orange cells are names to check, red cells are pages that need a number, blue cells have been changed.</p>
+          ) : (
+            <>
+              <h3>Row {current.row_index + 1}: {current.name || "(type the name)"}</h3>
+              {current.added && <p>You added this row.</p>}
+              {isDoubtfulName(current) && !current.removed && <p className="why">{reasonText(current.flag_reason)}</p>}
+              {problem && (
+                <p className="bad">
+                  {problem.detail}
+                  {problem.suggested && (
+                    <><br /><button type="button" className="btn secondary" onClick={() => { commit(current.id, "page", problem.suggested); focusGrid(); }}>
+                      Use {problem.suggested} for this page
+                    </button></>
+                  )}
+                </p>
+              )}
+              {changed && (
+                <p>The tool read {columnLabel(key)}: <b>{current.original_fields[key] || "(blank)"}</b>{" "}
+                  <button type="button" className="link-btn" onClick={() => { commit(current.id, key, String(current.original_fields[key] ?? "")); focusGrid(); }}>
+                    Use that again
+                  </button></p>
+              )}
+              {runIds.length > 1 && key !== "page" && (
+                <button type="button" className="btn" onClick={() => { fillDown(); focusGrid(); }}>
+                  Fill down {runIds.length - 1} row{runIds.length === 2 ? "" : "s"} (Ctrl+D)
+                </button>
+              )}
+              <button type="button" className="btn secondary" onClick={add}>Add a row below</button>
+              <button type="button" className="btn secondary" onClick={() => setRemoved(current.id, !current.removed)}>
+                {current.removed ? "Put this row back" : "Remove this row"}
+              </button>
+              {current.pageno_image && (
+                <button type="button" className="btn secondary" onClick={() => setShowNumber((v) => !v)}>
+                  {showNumber ? "Show the names" : "Show the page number"}
+                </button>
+              )}
+              {key !== "page" && <p style={{ color: "#888" }}>To change many rows: click the first cell, then Shift-click the last, then Ctrl+D.</p>}
+              {key === "page" && <p style={{ color: "#888" }}>The picture shows the bottom then the top edge of the page. A number typed here applies to the whole page.</p>}
+            </>
           )}
         </div>
-
-        {focusId !== null && (
-          <div className="card" style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <span style={{ fontSize: 13 }}>Showing one row, opened from the search.</span>
-            <button type="button" className="btn secondary" onClick={() => setFocusId(null)}>Show all rows</button>
-          </div>
-        )}
-
-        <div className="filters" style={{ marginBottom: 12 }}>
-          {filters.map((f) => (
-            <button key={f.key} className={filter === f.key ? "active" : ""} onClick={() => { setFilter(f.key); setFocusId(null); }}>
-              {f.label} ({f.count})
-            </button>
-          ))}
-          <input
-            placeholder="Filter by name..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            style={{ float: "right", padding: "6px 10px", border: "1px solid #ccc", borderRadius: 6, width: 220 }}
-          />
-        </div>
-
-        <div id="rows-start" />
-        {lastRemoved !== null && (
-          <div className="card removed-notice" role="status">
-            Row #{records.find((r) => r.id === lastRemoved)?.row_index} is out of the export.{" "}
-            <button type="button" className="link-btn" style={{ marginBottom: 0, fontSize: 13 }} onClick={() => undoRemove(lastRemoved)}>Undo</button>
-          </div>
-        )}
-
-        {visible.length === 0 ? (
-          <div className="card" style={{ textAlign: "center", color: "#888" }}>No rows match.</div>
-        ) : (
-          visible.map((rec) => (
-            <Row key={rec.id} rec={rec} onSaved={onSaved} onOpenImage={setLightbox} />
-          ))
-        )}
+        {current ? <Picture row={current} showNumber={showNumber} onEnlarge={setLightbox} /> : <div className="picture" />}
       </div>
 
       <div id="lightbox" className={lightbox ? "open" : ""} onClick={() => setLightbox(null)}>

@@ -29,7 +29,7 @@ from .ocr import _wordlike
 from .pages import _banner_key, _looks_isolated, resolve_page_numbers
 from .confidence import score_record
 from .corrections import _char_substitutions, find_corrections, mine_patterns
-from .parser import clean_name_text, is_non_name
+from .parser import clean_name_and_matric, clean_name_text, is_non_name, parse_lines_to_records
 from .review import build_review_rows
 
 _failures = []
@@ -1063,8 +1063,46 @@ def test_detect_banners_footer_guard_and_noise_clustering():
           _detect_banners(doc([f"UNRELATED LINE NUMBER {chr(65 + i) * 7}" for i in range(10)], top=910)), set())
 
 
+def test_matric_numbers_get_their_own_column():
+    for text, want in [
+        ("APH/18/5328 AJAYI Sample", ("AJAYI Sample", "APH/18/5328")),
+        ("AJAYI APH/18/5328 Sample", ("AJAYI Sample", "APH/18/5328")),       # mid-name used to stay in the name
+        ("170404012 AJAYI Sample", ("AJAYI Sample", "170404012")),           # digits only used to leave "04012"
+        ("1. 15/52HA001 AJAYI Sample", ("AJAYI Sample", "15/52HA001")),
+        ("AJAYI Sample 14CD017321", ("AJAYI Sample", "14CD017321")),
+        ("AJAYI Sample 14 PMT/00/0001", ("AJAYI Sample", "PMT/00/0001")),
+        ("12. AJAYI Sample", ("AJAYI Sample", "")),                          # a list number is not one
+    ]:
+        check(f"matric split: {text!r}", clean_name_and_matric(text), want)
+    check("a session is not a matric number", clean_name_and_matric("AJAYI Sample 2019/2020")[1], "")
+
+    def line(text, top, left, right):
+        return Line(text=text, top=top, bottom=top + 20, left=left, right=right, column_index=0)
+
+    # a table with the matric number in its own column, read column by column
+    records, _ = parse_lines_to_records(
+        [line("170404012", 100, 50, 150), line("170404013", 130, 50, 150),
+         line("AJAYI Sample", 101, 200, 340), line("BELLO Example", 131, 200, 340)], "1")
+    check("table matric column joins the name level with it",
+          [(r["name"], r["matric_number"]) for r in records],
+          [("AJAYI Sample", "170404012"), ("BELLO Example", "170404013")])
+    # a course code inside the number must not make it a course heading
+    records, state = parse_lines_to_records(
+        [line("ECO/16/1204", 100, 50, 190), line("ECO/16/1205", 130, 50, 190),
+         line("AJAYI Sample", 100, 300, 440), line("BELLO Example", 130, 300, 440)], "1")
+    check("a lone matric number is not a course heading",
+          ([r["matric_number"] for r in records], state.course), (["ECO/16/1204", "ECO/16/1205"], ""))
+    # two columns of names: each number goes to the nearest name across
+    records, _ = parse_lines_to_records(
+        [line("AJAYI Sample", 100, 50, 200), line("170404012", 100, 220, 300),
+         line("BELLO Example", 100, 500, 650), line("170404013", 100, 670, 750)], "1")
+    check("nearest name across gets the number",
+          [(r["name"], r["matric_number"]) for r in records],
+          [("AJAYI Sample", "170404012"), ("BELLO Example", "170404013")])
+
+
 def main():
-    for t in (test_name_cleaning, test_wordlike, test_line_grouping,
+    for t in (test_matric_numbers_get_their_own_column, test_name_cleaning, test_wordlike, test_line_grouping,
               test_batch_file_order, test_classification, test_split_name_band_merge, test_adaptive_zoom,
               test_dewarp_only_fires_on_real_keystone, test_number_column_bands, test_wrapped_name_merge, test_cross_file_dedupe, test_repeats_across_pages, test_overlapping_files, test_non_name_lines, test_confidence_scoring, test_corrections_diff_and_mining,
               test_review_rows_flag_and_carry_image_path, test_looks_isolated, test_resolve_page_numbers,
